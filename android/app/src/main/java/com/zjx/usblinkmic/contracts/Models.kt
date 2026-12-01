@@ -9,7 +9,9 @@ data class AudioParameters(val sampleRate: Int = 44100, val channels: Int = 1, v
 object Capabilities {
  const val PROTOCOL_VERSION = 4
  const val CONTROL_REVISION = 1
- const val RUNTIME_REVISION = 416
+ const val RUNTIME_REVISION = 417
+ const val CONTROL_SOCKET_PREFIX = "usblinkmic-control-v4-"
+ fun controlSocketName(port: Int) = "$CONTROL_SOCKET_PREFIX$port"
  const val WIFI_REVISION = 1
  const val BONJOUR_SERVICE_TYPE = "_usblinkmic._tcp."
  const val CONTROL_COMPONENT = "com.zjx.usblinkmic/.AdbControlActivity"

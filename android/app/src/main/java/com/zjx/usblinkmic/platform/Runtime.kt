@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioRecord
 import android.media.AudioFormat
 import android.media.MediaRecorder
+import android.net.LocalServerSocket
 import android.os.Build
 import androidx.compose.runtime.mutableStateOf
 import com.zjx.usblinkmic.contracts.*
@@ -12,6 +13,9 @@ import com.zjx.usblinkmic.support.*
 import org.json.JSONObject
 import android.util.Log
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.InetAddress
 import java.util.UUID
@@ -41,6 +45,8 @@ object Runtime {
   return launch.intent.takeIf { SystemClock.elapsedRealtime()-launch.created<=15000 }
  }
  private var server: ServerSocket? = null
+ private var localServer: LocalServerSocket? = null
+ private val controlCommandLock = Any()
  private val main: android.os.Handler? by lazy {
   try {
    android.os.Handler(android.os.Looper.getMainLooper())
@@ -313,52 +319,97 @@ object Runtime {
   val channels = if (p.channels == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
   return p.sampleRate in Capabilities.SAMPLE_RATES && p.channels in Capabilities.CHANNELS && AudioRecord.getMinBufferSize(p.sampleRate, channels, encoding) > 0
  }
- fun beginControl(context: Context, port: Int) {
+ internal fun isAllowedLocalControlUid(uid: Int, appUid: Int) = uid == 0 || uid == 2000 || uid == appUid
+ @Synchronized fun beginControl(context: Context, port: Int) {
   val appContext=context.applicationContext
-  if (server != null && server!!.localPort==port) return
+  if (server?.localPort==port && localServer!=null) return
   check(server==null || requests.values.none{it.accepted && !it.cancelled}) { "CONTROL_PORT_BUSY" }
-  server?.close()
-  server = ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"))
+  val tcp = ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"))
+  val local = try {
+   LocalServerSocket(Capabilities.controlSocketName(port))
+  } catch (error: IOException) {
+   tcp.close()
+   throw error
+  }
+  val previousTcp=server
+  val previousLocal=localServer
+  server=tcp
+  localServer=local
+  previousTcp?.close()
+  previousLocal?.close()
   thread(name = "linkmic-control", isDaemon = true) {
-   while (server?.isClosed == false) {
+   while (true) {
+    val client = try { tcp.accept() } catch (error: IOException) {
+     if (!tcp.isClosed) logControlFailure(error)
+     break
+    }
     try {
-     val client = server!!.accept(); client.soTimeout = 3000
      client.use { socket ->
-      val input = socket.getInputStream(); val bytes = ArrayList<Byte>()
-      while (bytes.size <= 8192) { val b = input.read(); if (b < 0 || b == 10) break; bytes.add(b.toByte()) }
-      require(bytes.size <= 8192) { "CONTROL_TOO_LARGE" }
-      val command = JSONObject(bytes.toByteArray().toString(Charsets.UTF_8))
-      val request = requests[command.optString("session")]
-      val authorized = request != null && java.security.MessageDigest.isEqual(command.optString("token").toByteArray(), request.token.toByteArray())
-      val tombstone=cancelledSessions[command.optString("session")]
-      val cancelledBeforeStart=request==null && tombstone!=null && java.security.MessageDigest.isEqual(command.optString("token").toByteArray(),tombstone.toByteArray())
-      val reply = if(command.optInt("controlRevision",-1)!=Capabilities.CONTROL_REVISION) JSONObject().put("error","CONTROL_REVISION_MISMATCH") else if(cancelledBeforeStart) JSONObject().put("protocol",4).put("session",command.optString("session")).put("cancelled",true).put("accepted",false).put("cancelAccepted",true).put("producerStopped",true).put("error","") else if (!authorized) JSONObject().put("error", "AUTH_REQUIRED") else {
-       request!!
-       val microphonePermission = if(request.mode=="audio" || request.mode=="wifi") {
-        if(appContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED) PermissionState.ALLOWED
-        else when(state.value.microphonePermission) {
-         PermissionState.WAITING -> PermissionState.WAITING
-         PermissionState.DENIED -> PermissionState.DENIED
-         PermissionState.SETTINGS_REQUIRED -> PermissionState.SETTINGS_REQUIRED
-         else -> PermissionState.DENIED
-        }
-       } else state.value.microphonePermission
-       if(command.optString("command")=="ncmState" && request.mode=="ncm" && request.accepted && !request.cancelled) update { it.copy(phoneInternet=if(command.optString("network")=="connected") ModuleStatus(TaskPhase.RUNNING,"USB共享已连接") else ModuleStatus(TaskPhase.CONNECTING,"正在等待USB连接")) }
-       if (command.optString("command") == "stop") { request.cancelled = true; stop(appContext, request, source = "macControl") }
-       val s = state.value
-       val response = JSONObject().put("protocol", 4).put("session", request.session).put("cancelled", request.cancelled).put("cancelAccepted",request.cancelled).put("producerStopped",when(request.mode){"audio","wifi" -> !MicrophoneService.hasCapture(request);"vpn" -> vpnRequest !== request;else -> true}).put("error", request.error)
-        .put("accepted",request.accepted).put("recording", MicrophoneService.isRecording(request))
-        .put("microphonePermission", permission(microphonePermission)).put("notificationPermission", permission(s.notificationPermission)).put("vpnPermission", permission(s.vpnPermission))
-        .put("network", when(s.macInternet.phase) { TaskPhase.RUNNING -> "connected"; TaskPhase.FAILED -> "failed"; else -> "preparing" })
-       if(request.mode=="audio" || request.mode=="wifi") MicrophoneService.addStatusFields(response,request)
-       response
-      }
-      reply.put("controlRevision",Capabilities.CONTROL_REVISION)
-      socket.getOutputStream().write((reply.toString() + "\n").toByteArray())
+      socket.soTimeout = 3000
+      handleControl(appContext, socket.getInputStream(), socket.getOutputStream())
      }
-    } catch (e: Exception) { logRateLimited(key = "control.requestFailed", module = "control", stage = "requestFailed", message = e.message ?: e.javaClass.simpleName) }
+    } catch (error: Exception) { logControlFailure(error) }
    }
   }
+  thread(name = "linkmic-local-control", isDaemon = true) {
+   while (true) {
+    val client = try { local.accept() } catch (error: IOException) {
+     if (synchronized(this) { localServer === local }) logControlFailure(error)
+     break
+    }
+    try {
+     client.use { socket ->
+      socket.soTimeout = 3000
+      if (isAllowedLocalControlUid(socket.peerCredentials.uid, android.os.Process.myUid())) {
+       handleControl(appContext, socket.inputStream, socket.outputStream)
+      }
+     }
+    } catch (error: Exception) { logControlFailure(error) }
+   }
+  }
+ }
+ private fun logControlFailure(error: Exception) {
+  logRateLimited(key = "control.requestFailed", module = "control", stage = "requestFailed", message = error.message ?: error.javaClass.simpleName)
+ }
+ private fun handleControl(appContext: Context, input: InputStream, output: OutputStream) {
+  val bytes = ArrayList<Byte>()
+  while (bytes.size <= 8192) { val byte = input.read(); if (byte < 0 || byte == 10) break; bytes.add(byte.toByte()) }
+  require(bytes.size <= 8192) { "CONTROL_TOO_LARGE" }
+  val command = JSONObject(bytes.toByteArray().toString(Charsets.UTF_8))
+  val reply = synchronized(controlCommandLock) { controlResponse(appContext, command) }
+  reply.put("controlRevision",Capabilities.CONTROL_REVISION)
+  output.write((reply.toString() + "\n").toByteArray())
+ }
+ private fun controlResponse(appContext: Context, command: JSONObject): JSONObject {
+  if (command.optInt("controlRevision",-1)!=Capabilities.CONTROL_REVISION) return JSONObject().put("error","CONTROL_REVISION_MISMATCH")
+  val session=command.optString("session")
+  val token=command.optString("token").toByteArray()
+  val request=requests[session]
+  if (request==null) {
+   val tombstone=cancelledSessions[session]
+   if (tombstone!=null && java.security.MessageDigest.isEqual(token,tombstone.toByteArray())) {
+    return JSONObject().put("protocol",4).put("session",session).put("cancelled",true).put("accepted",false).put("cancelAccepted",true).put("producerStopped",true).put("error","")
+   }
+  }
+  if (request==null || !java.security.MessageDigest.isEqual(token, request.token.toByteArray())) return JSONObject().put("error", "AUTH_REQUIRED")
+  val microphonePermission = if(request.mode=="audio" || request.mode=="wifi") {
+   if(appContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED) PermissionState.ALLOWED
+   else when(state.value.microphonePermission) {
+    PermissionState.WAITING -> PermissionState.WAITING
+    PermissionState.DENIED -> PermissionState.DENIED
+    PermissionState.SETTINGS_REQUIRED -> PermissionState.SETTINGS_REQUIRED
+    else -> PermissionState.DENIED
+   }
+  } else state.value.microphonePermission
+  if(command.optString("command")=="ncmState" && request.mode=="ncm" && request.accepted && !request.cancelled) update { it.copy(phoneInternet=if(command.optString("network")=="connected") ModuleStatus(TaskPhase.RUNNING,"USB共享已连接") else ModuleStatus(TaskPhase.CONNECTING,"正在等待USB连接")) }
+  if (command.optString("command") == "stop") { request.cancelled = true; stop(appContext, request, source = "macControl") }
+  val snapshot = state.value
+  val response = JSONObject().put("protocol", 4).put("session", request.session).put("cancelled", request.cancelled).put("cancelAccepted",request.cancelled).put("producerStopped",when(request.mode){"audio","wifi" -> !MicrophoneService.hasCapture(request);"vpn" -> vpnRequest !== request;else -> true}).put("error", request.error)
+   .put("accepted",request.accepted).put("recording", MicrophoneService.isRecording(request))
+   .put("microphonePermission", permission(microphonePermission)).put("notificationPermission", permission(snapshot.notificationPermission)).put("vpnPermission", permission(snapshot.vpnPermission))
+   .put("network", when(snapshot.macInternet.phase) { TaskPhase.RUNNING -> "connected"; TaskPhase.FAILED -> "failed"; else -> "preparing" })
+  if(request.mode=="audio" || request.mode=="wifi") MicrophoneService.addStatusFields(response,request)
+  return response
  }
  private fun permission(p: PermissionState) = when(p) { PermissionState.NOT_REQUESTED -> "notRequested"; PermissionState.WAITING -> "waiting"; PermissionState.ALLOWED -> "allowed"; PermissionState.DENIED -> "denied"; PermissionState.SETTINGS_REQUIRED -> "settingsRequired" }
  fun stop(context: Context, request: Request, source: String = "system") {
