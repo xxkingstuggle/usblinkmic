@@ -3,7 +3,7 @@
 用户明确决定“不需要测试互联网健康，成功连接上就行”，随后授权实施。此条款覆盖原规格中的公网探测成功门槛；冻结原规格、历史测试和T01—T24记录保持不变。
 
 - 能力发现：protocol=4、runtimeRevision>=407、controlRevision=1、受DUMP保护的AdbControlActivity。两端成套升级，不兼容旧控制修订。
-- 每个控制JSON请求与响应包含controlRevision=1；身份仍为session与token，取消响应须匹配本次session。控制通道仅loopback/ADB转发；不记录token。
+- 每个控制JSON请求与响应包含controlRevision=1；身份仍为session与token，取消响应须匹配本次session。控制通道仅loopback/ADB转发；Android runtimeRevision>=417 额外公布可选 `controlAbstractPrefix`（`localabstract:` 抽象域套接字，仅允许 UID 0/2000/应用自身），Mac 优先复用该路径以绕开 Android Doze/后台 eBPF IP 防火墙，对旧版 416 TCP 路径在访问前先做临时 Doze 豁免与 Binder 解冻；不记录token。
 - stop/status的cancelAccepted表示已接受取消；producerStopped表示本次录音已关闭，或VPN服务已销毁并关闭TUN。NCM没有应用内生产者，因此为true，不代表系统USB共享已恢复。
 - Mac仅在匹配session且cancelAccepted与producerStopped均true后移除控制通道；否则保留journal及错误供重试。取消已接受但生产者未停时轮询status，避免重复启动取消Activity。
 - 未创建会话的匹配取消保留内存墓碑，防止同进程迟到启动。墓碑不跨进程持久化，没有实现requestID或24小时持久墓碑；不得宣称具备这些保证。

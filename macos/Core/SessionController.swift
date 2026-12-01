@@ -1180,7 +1180,7 @@ private final class AudioDelivery: @unchecked Sendable {
   let failureIntent=microphoneIntent
   failingAudioSessions.insert(id);defer{failingAudioSessions.remove(id)}
   log("audio","failure","session=\(id), frames=\(audioPacketCount), reason=\(message), \(output.diagnostics)")
-  if let port=session.controlForward,let response=try? await ControlClient.request(port:port,body:["command":"status","session":id,"token":session.token]),response["cancelled"] as? Bool == true {
+  if session.controlForward != nil,let response=try? await requestPhoneControl(.microphone,session,body:["command":"status"],recoverTimeout:false),response["cancelled"] as? Bool == true {
    guard valid(.microphone,id) else{return}
    revokeMicrophoneIntent("phoneStop")
    await stop(.microphone)
@@ -1252,18 +1252,18 @@ private final class AudioDelivery: @unchecked Sendable {
      let devices=ADB.devices(try await self.adb.run(nil,["devices"],timeout:3))
      guard self.intentIsCurrent(intent,serial:session.serial) else{return}
      guard devices.contains(where:{$0.0==session.serial && $0.1=="device"}) else{throw LinkError.failure("DEVICE_DISCONNECTED","原手机尚未恢复")}
-     guard let port=session.controlForward,let target=session.controlTarget else{throw LinkError.failure("CONTROL_FORWARD","缺少原会话控制通道")}
+     guard let port=session.controlForward,let remote=session.effectiveControlRemote else{throw LinkError.failure("CONTROL_FORWARD","缺少原会话控制通道")}
      let mappings=try await self.adb.run(nil,["forward","--list"],timeout:3)
      guard self.intentIsCurrent(intent,serial:session.serial) else{return}
-     if !ADB.ownsMapping(mappings,serial:session.serial,local:"tcp:\(port)",remote:"tcp:\(target)") {
+     if !ADB.ownsMapping(mappings,serial:session.serial,local:"tcp:\(port)",remote:remote) {
       guard !mappings.split(separator:"\n").contains(where:{$0.split(whereSeparator:{$0.isWhitespace}).dropFirst().first==Substring("tcp:\(port)")}) else{throw LinkError.failure("OWNERSHIP_CHANGED","原控制端口已被占用")}
-      let forwarding=Task {try await self.adb.run(session.serial,["forward","--no-rebind","tcp:\(port)","tcp:\(target)"],timeout:3)}
+      let forwarding=Task {try await self.adb.run(session.serial,["forward","--no-rebind","tcp:\(port)",remote],timeout:3)}
       self.audioForwardChange=(session.id,forwarding)
       do {_ = try await forwarding.value} catch {if self.audioForwardChange?.id==session.id {self.audioForwardChange=nil};throw error}
       if self.audioForwardChange?.id==session.id {self.audioForwardChange=nil}
      }
      guard self.intentIsCurrent(intent,serial:session.serial) else{return}
-     let state=try await ControlClient.request(port:port,body:["command":"status","session":session.id,"token":session.token])
+     let state=try await self.requestPhoneControl(.microphone,session,body:["command":"status"],refreshAccess:true)
      guard self.intentIsCurrent(intent,serial:session.serial),self.owned[.microphone]?.id==session.id else{return}
      guard state["protocol"] as? Int==Capabilities.protocolVersion,state["session"] as? String==session.id else{throw LinkError.failure("PROTOCOL_MISMATCH","无法确认原手机会话，未重新录音")}
      guard state["cancelled"] as? Bool==false,state["accepted"] as? Bool==true,state["microphonePermission"] as? String=="allowed" else {
