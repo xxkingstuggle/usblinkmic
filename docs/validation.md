@@ -2,6 +2,19 @@
 
 统一检查入口为 `bash scripts/validate.sh`。构建环境见[开发指南](development.md)，完整场景见[验收矩阵](acceptance.md)。
 
+## 锁屏深度 Doze 控制通道修复与真机验证（2026-12-01）
+
+- **根因与修复**：手机锁屏进入深度 Doze 或应用退后台冻结（`cgroup.freeze=1`、`blocked=DOZE|APP_BACKGROUND`）时，Android 内核 eBPF 防火墙会丢弃发往应用 UID 的 `127.0.0.1:48125` 回环 TCP SYN，令单线程 `adbd` 同步阻塞在 `SYN-SENT` 上并拖死整条 ADB 传输通道。本轮修复包含：
+  - Android 侧（`runtimeRevision=417`）在保留既有 TCP 控制端口的同时新增经 `SO_PEERCRED` UID（0/2000/应用自身）和会话令牌校验的 `localabstract:usblinkmic-control-v4-<port>` 抽象域套接字，并通过 `CapabilityProvider` 公布可选 `controlAbstractPrefix`。
+  - macOS 侧优先协商并持久化 `localabstract:` 远端目标（覆盖 `launchPhone`、NCM 重枚举后的 `controlRestored`、音频自动恢复与停止/取消清理）；兼容旧版 `runtimeRevision=416` TCP 路径，在发控制请求前自动执行临时 Doze 豁免（`cmd deviceidle tempwhitelist -d 30000`）与 `CapabilityProvider` Binder 解冻。
+  - `ControlClient` 区分立即 EOF（`CONTROL_CLOSED`）与接收超时（`CONTROL_TIMEOUT`），避免启动初期误触发 ADB 重连；`recoverStalledADB` 恢复窗口调至 25 秒；`pendingRecovery` 后台重试加入 15s–120s 指数退避（手动触发或真实拔插重连立即复位）。
+- **门禁与自动化**：`shasum -a 256 -c docs/requirements.sha256`、`python3 scripts/secret-scan.py`、`python3 scripts/relay-integration.py`、`swift test` 全量 **122/122 通过**（`CoreTests` 69、`SupportTests` 45、`UITests` 8，含新增 7 项控制通道与 NCM 重枚举恢复测试）；Android Debug/Release 构建、仪器测试编译、2 项新增控制能力单测及 Release vital lint（0 issues）通过（Debug lint 0 错误、45 条既有基线警告；既有 `WifiAutoConnectTests.autoConnectPreparesSessionForTrustedMacOverLoopback` 在改动前已因协议整型/布尔断言不匹配失败，使 Android 全量单测停在 41/42，未在本轮越界修改）。
+- **本地安装与真机验证（Redmi Turbo 4 Pro / Android 17 / HyperOS）**：
+  - 本地构建签名包 `4.0.18-doze-fix.2`（`artifacts/local-release/4.0.18-doze-fix.2`，`verify-release.py` 54 项资源与 DMG 校验通过）并替换安装 `/Applications/USB LinkMic.app`（`codesign --verify --deep --strict` 通过）。
+  - **旧版 4.0.17（`runtimeRevision=416`）兼容实测**：在不清除既有卡死恢复记录的前提下，于手机锁屏冻结状态启动新包，旧会话在 `1595ms` 内一次完成取消与清理，`owned-sessions.json` 清空为 `[]`，无 `CONTROL_TIMEOUT`、无 ADB 断连；在强制深度 Doze（`mDeviceIdleMode=true`、`effective=DOZE|APP_BACKGROUND`）下完成手机给 Mac 供网开启 → 经 USB 网卡访问公网（HTTP 200）→ 停止无残留，50 条日志 0 异常。
+  - **新版配套 APK（`runtimeRevision=417`、`localabstract:`）实测**：使用原签名覆盖安装至手机（回报 `controlAbstractPrefix=usblinkmic-control-v4-`）后，在强制深度 Doze 且未申请 `tempwhitelist`（全程 `effective=DOZE|APP_BACKGROUND`）下，完成两轮完整「开启 → NCM 重枚举后维持 `localabstract:usblinkmic-control-v4-48125` 转发 → 经 USB 网卡访问公网（HTTP 200，59ms / 116ms）→ 停止清零」，停止后 `owned-sessions.json` 为 `[]`、无残留 `adb forward`、0 异常，验证结束后已执行 `cmd deviceidle unforce` 恢复系统休眠策略。
+- **未实测项**：本轮未重跑真实 USB/Wi-Fi 音频流、Mac 反向供网给手机运行态、两台真机自动换机及完整 `T01`–`T24` 验收矩阵；本轮产物仅保存在本地工作区与本机安装，未推送远端或发布 GitHub Release。
+
 ## 本机宿主侧代码加固与动态验证（2026-11-26）
 
 - **范围与边界**：本轮仅针对 `macos/` 执行并发连接安全加固、日志脱敏升级、桌面端多设备/日志工作区与无障碍精修及宿主侧动态验证；因本机无现成 JDK，严格遵守未实编译不改动原则，未修改任何 `.kt` 源码，亦未替换 `/Applications/USB LinkMic.app` 生产安装包，未修改冻结的 `docs/requirements.md`（SHA-256 校验通过）与 `docs/acceptance.md`（`T01`–`T24`）。
