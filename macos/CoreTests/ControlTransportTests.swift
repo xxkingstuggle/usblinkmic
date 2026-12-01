@@ -191,4 +191,58 @@ final class ControlTransportTests:XCTestCase {
   XCTAssertEqual(calls.contains("tempwhitelist"),!abstract)
   XCTAssertEqual(try String(contentsOf:journal,encoding:.utf8),"[]")
  }
+
+ @MainActor func testNCMControlRestorePreservesAbstractRemote() async throws {
+  let root=try fixture()
+  defer {try? FileManager.default.removeItem(at:root)}
+  let (server,port)=try await serve(root,"""
+  reply = dict(protocol=4, controlRevision=1, session=request["session"], accepted=True, cancelAccepted=True, producerStopped=True)
+  conn.sendall(json.dumps(reply).encode() + bytes([10]))
+  """)
+  defer {server.terminate()}
+  let controlPort=Settings().controlPort
+  let remote="localabstract:usblinkmic-control-v4-\(controlPort)"
+  try installScript("""
+  #!/bin/sh
+  printf '%s\\n' "$*" >> '\(root.path)/adb.log'
+  case "$*" in
+   devices*) echo 'test-device device';;
+   "-s test-device shell -T echo usblinkmic-adb-ready") echo 'usblinkmic-adb-ready';;
+   "-s test-device shell pm list packages com.zjx.usblinkmic") echo 'package:com.zjx.usblinkmic';;
+   "-s test-device shell pm path com.zjx.usblinkmic") echo 'package:/data/app/base.apk';;
+   "-s test-device shell content call "*) echo 'Result: Bundle[{protocol=4, runtimeRevision=417, controlComponent=\(Capabilities.androidControlComponent), controlRevision=1, controlAbstractPrefix=usblinkmic-control-v4-}]';;
+   "-s test-device shell svc usb getFunctions") echo 'ncm';;
+   "-s test-device shell getprop sys.usb.state"|"-s test-device shell getprop sys.usb.config") echo 'adb';;
+   "-s test-device shell getprop ro.build.version.sdk") echo '37';;
+   "-s test-device shell dumpsys ethernet") echo 'usb0';;
+   "-s test-device shell env CLASSPATH="*)
+    session=$(printf '%s' "$*" | awk '{print $NF}' | tr -d "'")
+    if [ -f '\(root.path)/restored' ]; then exit 1; fi
+    printf '{"action":"status","session":"%s","ok":true,"tethered":["usb0"]}\\n' "$session"
+    ;;
+   "-s test-device forward tcp:0 \(remote)") echo '\(port)';;
+   "forward --list")
+    if [ -f '\(root.path)/restored' ]; then echo 'test-device tcp:\(port) \(remote)'; fi
+    ;;
+   "-s test-device forward --no-rebind tcp:\(port) \(remote)") echo '\(remote)' > '\(root.path)/restored';;
+   "-s test-device forward --remove tcp:\(port)") echo removed > '\(root.path)/removed';;
+   "-s test-device get-state") echo 'device';;
+   "-s test-device shell am start "*) exit 0;;
+   *) exit 1;;
+  esac
+  """,at:root.appendingPathComponent("platform-tools/adb"))
+  let state=root.appendingPathComponent("state")
+  let controller=SessionController(resourceRoot:root,stateDirectory:state)
+  controller.boot()
+  let deadline=ContinuousClock.now + .seconds(5)
+  while controller.recovering,ContinuousClock.now<deadline {try await Task.sleep(for:.milliseconds(20))}
+  controller.send(.start(.phoneInternet))
+  let restored=try await waitForFile(root.appendingPathComponent("restored"))
+  XCTAssertEqual(restored,"\(remote)\n")
+  await controller.stop(.phoneInternet)
+  _ = await controller.shutdown(timeout:1)
+  let calls=try String(contentsOf:root.appendingPathComponent("adb.log"),encoding:.utf8)
+  XCTAssertTrue(calls.contains("forward --no-rebind tcp:\(port) \(remote)"))
+  XCTAssertFalse(calls.contains("forward --no-rebind tcp:\(port) tcp:\(controlPort)"))
+ }
 }

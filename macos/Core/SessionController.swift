@@ -1456,11 +1456,11 @@ private final class AudioDelivery: @unchecked Sendable {
   guard valid(.phoneInternet,id) else{throw CancellationError()}
   await checkUSBCharging(serial:serial)
   guard valid(.phoneInternet,id) else{throw CancellationError()}
-  guard let port=owned[.phoneInternet]?.controlForward else{throw LinkError.failure("CONTROL_FORWARD","缺少本次控制通道回执")}
+  guard let port=owned[.phoneInternet]?.controlForward,let remote=owned[.phoneInternet]?.effectiveControlRemote else{throw LinkError.failure("CONTROL_FORWARD","缺少本次控制通道回执")}
   let mappings=try await adb.run(nil,["forward","--list"],timeout:3)
-  if !ADB.ownsMapping(mappings,serial:serial,local:"tcp:\(port)",remote:"tcp:\(settings.controlPort)") {
+  if !ADB.ownsMapping(mappings,serial:serial,local:"tcp:\(port)",remote:remote) {
    guard !mappings.split(separator:"\n").contains(where:{$0.split(whereSeparator:{$0.isWhitespace}).dropFirst().first==Substring("tcp:\(port)")}) else{throw LinkError.failure("OWNERSHIP_CHANGED","原控制端口已被其他会话使用，未覆盖")}
-   _ = try await adb.run(serial,["forward","--no-rebind","tcp:\(port)","tcp:\(settings.controlPort)"])
+   _ = try await adb.run(serial,["forward","--no-rebind","tcp:\(port)",remote])
    log("phoneInternet","controlRestored","USB重枚举后的本次控制通道已恢复")
   }
   guard valid(.phoneInternet,id) else{throw CancellationError()}
