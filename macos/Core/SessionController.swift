@@ -8,6 +8,24 @@ import Support
 
 private struct OwnedSession: Codable {
  var id:String; var serial:String; var token:String; var controlForward:Int?; var controlTarget:Int?; var controlComponent:String?; var reverse:String?; var relayPID:Int32?; var relayExecutable:String?; var ncmServices:[NCMServiceReceipt]?; var ncmUSBChanged:Bool?; var ncmRequested:Bool?; var ncmBorrowed:Bool?; var ncmPendingStart:String?; var ncmResults:[String]?; var oldUSB:String?; var originalInterface:String?; var module:String
+ var controlRemote:String?
+ var effectiveControlRemote:String? {controlRemote ?? controlTarget.map {"tcp:\($0)"}}
+}
+
+struct PendingRecoveryBackoff {
+ private(set) var failures=0
+ private var lastFailure:TimeInterval?
+
+ mutating func begin(at now:TimeInterval,force:Bool) -> Bool {
+  if force {self=Self()}
+  guard let lastFailure else{return true}
+  return now-lastFailure>=TimeInterval(15 * (1 << (failures-1)))
+ }
+
+ mutating func failed(at now:TimeInterval) {
+  failures=min(4,failures+1)
+  lastFailure=now
+ }
 }
 
 private struct AudioDeliveryUpdate: Sendable {
@@ -89,7 +107,9 @@ private final class AudioDelivery: @unchecked Sendable {
  private var owned:[Workspace:OwnedSession]=[:]
  private var pendingRecovery:[OwnedSession]=[]
  private var missingDeviceSince:[String:TimeInterval]=[:]
- private var pendingRecoveryAttemptAt:[String:TimeInterval]=[:]
+ private var pendingRecoveryBackoff:[String:PendingRecoveryBackoff]=[:]
+ private var recoveryTransportReconnectUntil:[String:TimeInterval]=[:]
+ private var legacyControlPreparedAt:[String:ContinuousClock.Instant]=[:]
  private var pendingRecoveryInProgress=Set<String>()
  private let missingDeviceGrace:TimeInterval = 6
  private(set) var activeSessions:[Workspace:String]=[:]
@@ -198,7 +218,7 @@ private final class AudioDelivery: @unchecked Sendable {
   observer.start()
   startWifiAutoConnectIfNeeded()
   ProcessRunner.$currentGroup.withValue(processGroup) {
-   recoveryJob=Task {await refresh();await recover();recovering=false;recoveryJob=nil;if !quitting {await refresh()}}
+   recoveryJob=Task {await refresh();await recover();recovering=false;recoveryJob=nil;if snapshot.recoveryMessage==Self.recoveringMessage {snapshot.recoveryMessage=""};if !quitting {await refresh()}}
    timer=Task {while !Task.isCancelled,!quitting {try? await Task.sleep(nanoseconds:1_000_000_000);if !Task.isCancelled,!quitting {await tick()}}}
    deviceMonitor=Task {while !Task.isCancelled,!quitting {try? await Task.sleep(nanoseconds:3_000_000_000);if !Task.isCancelled,!quitting,!recovering {await refresh()}}}
   }
@@ -486,7 +506,7 @@ private final class AudioDelivery: @unchecked Sendable {
  }
  private func removePending(_ id:String) {
   pendingRecovery.removeAll{$0.id==id}
-  pendingRecoveryAttemptAt[id]=nil
+  pendingRecoveryBackoff[id]=nil
  }
  private func recoveryMessageForPending() -> String {
   let devices=Set(pendingRecovery.map(\.serial)).count
@@ -539,7 +559,7 @@ private final class AudioDelivery: @unchecked Sendable {
     }catch {
      if quitting { shutdownCleanupAttempted.insert(module) }
      retainPending(session)
-     if isPhoneOnline(session.serial) {pendingRecoveryAttemptAt[session.id]=ProcessInfo.processInfo.systemUptime}
+     if isPhoneOnline(session.serial) {recordPendingRecoveryFailure(session.id)}
      errors.append(error.localizedDescription)
      status(module,.failed,"上次资源恢复待重试，请点击全部停止",error.localizedDescription,"CLEANUP_INCOMPLETE")
      try saveJournal()
@@ -586,7 +606,18 @@ private final class AudioDelivery: @unchecked Sendable {
    let tracked=Set([snapshot.selectedDeviceID].compactMap{$0}+owned.values.map(\.serial)+pendingRecovery.map(\.serial))
    let now=ProcessInfo.processInfo.systemUptime
    for serial in tracked {
-    if parsed.contains(where:{$0.id==serial && $0.state == .online}) {missingDeviceSince[serial]=nil}
+    if parsed.contains(where:{$0.id==serial && $0.state == .online}) {
+     if let missingSince=missingDeviceSince[serial],now-missingSince>=missingDeviceGrace,
+        missingSince>(recoveryTransportReconnectUntil[serial] ?? -.infinity),!isUSBReenumerating(serial) {
+      for session in pendingRecovery where session.serial==serial {
+       pendingRecoveryBackoff[session.id]=nil
+      }
+     }
+     if missingDeviceSince[serial] != nil || now>(recoveryTransportReconnectUntil[serial] ?? -.infinity) {
+      recoveryTransportReconnectUntil[serial]=nil
+     }
+     missingDeviceSince[serial]=nil
+    }
     else if missingDeviceSince[serial]==nil {missingDeviceSince[serial]=now}
    }
    let onlineDevices=parsed.filter{$0.state == .online}
@@ -700,25 +731,27 @@ private final class AudioDelivery: @unchecked Sendable {
  }
  private func retryPendingSession(_ session:OwnedSession,force:Bool=false) async {
   guard pendingRecovery.contains(where:{$0.id==session.id}),!pendingRecoveryInProgress.contains(session.id),canRetryPending(session) else{return}
-  let now=ProcessInfo.processInfo.systemUptime
-  guard force || now-(pendingRecoveryAttemptAt[session.id] ?? -.infinity)>=15 else{return}
+  guard pendingRecoveryBackoff[session.id,default:PendingRecoveryBackoff()].begin(at:ProcessInfo.processInfo.systemUptime,force:force) else{return}
   pendingRecoveryInProgress.insert(session.id)
   defer {pendingRecoveryInProgress.remove(session.id)}
-  pendingRecoveryAttemptAt[session.id]=now
   do {
    let warnings=try await cleanup(session,repairingCompanion:true)
    removePending(session.id)
-   try saveJournal()
+   do {try saveJournal()} catch {retainPending(session);throw error}
    if !warnings.isEmpty {log(session.module,"recoveryWarning","session=\(session.id), warnings=\(warnings.joined(separator:"；"))")}
    log(session.module,"recovered","session=\(session.id), device=\(deviceAlias(session.serial)), 原手机已重连并完成待处理清理")
    if let module=Workspace(rawValue:session.module) {showRecoveryCompleted(module)}
    snapshot.recoveryMessage=pendingRecovery.isEmpty ? "原手机资源已清理" : recoveryMessageForPending()
   }catch {
+   recordPendingRecoveryFailure(session.id)
    log(session.module,"recoveryRetryPending","session=\(session.id), error=\(error.localizedDescription)")
    if let module=Workspace(rawValue:session.module),owned[module]==nil {
     status(module,.failed,"旧会话清理未完成",error.localizedDescription,"CLEANUP_INCOMPLETE")
    }
   }
+ }
+ private func recordPendingRecoveryFailure(_ id:String) {
+  pendingRecoveryBackoff[id,default:PendingRecoveryBackoff()].failed(at:ProcessInfo.processInfo.systemUptime)
  }
  private func showRecoveryCompleted(_ module:Workspace) {
   guard owned[module]==nil,!pendingRecovery.contains(where:{$0.module==module.rawValue}) else{return}
@@ -810,7 +843,11 @@ private final class AudioDelivery: @unchecked Sendable {
  private var usbNetworkTransition:Bool {
   snapshot.settings.transport == .usb && owned[.phoneInternet] != nil && snapshot.phoneInternet.phase != .running
  }
+ private static let recoveringMessage="正在恢复上次会话，请稍候"
  private func start(_ module:Workspace) {
+  if recovering {
+   if snapshot.recoveryMessage.isEmpty {snapshot.recoveryMessage=Self.recoveringMessage}
+  }
   if module == .microphone,usbNetworkTransition {deferredNetworkResume=microphoneIntent;return}
   guard [.microphone,.phoneInternet,.macInternet].contains(module),jobs[module]==nil,owned[module]==nil,!stopping.contains(module),!snapshot.isSavingSettings,!recovering,!recoveryBlocked,!quitting else{
    log(module.rawValue,"startIgnored","hasJob=\(jobs[module] != nil), hasOwned=\(owned[module] != nil), stopping=\(stopping.contains(module)), saving=\(snapshot.isSavingSettings), recovering=\(recovering), blocked=\(recoveryBlocked)")
@@ -856,6 +893,7 @@ private final class AudioDelivery: @unchecked Sendable {
   do {
    try saveJournal();status(module,.checking,"检查前置条件")
    let errors=SettingsValidator.errors(settings);guard errors.isEmpty else{throw LinkError.failure("INVALID_SETTINGS",errors.joined(separator:"；"))}
+   var controlPrefix:String?
    if module != .microphone || settings.transport == .usb {
     guard !serial.isEmpty else{throw LinkError.failure("DEVICE_REQUIRED","连接USB手机并选择目标")}
     let devices=ADB.devices(try await adb.run(nil,["devices"]))
@@ -866,12 +904,12 @@ private final class AudioDelivery: @unchecked Sendable {
      _ = try await recoverStalledADB(serial,module:module.rawValue)
      guard valid(module,id) else{throw CancellationError()}
     }
-    try await prepareCompanion(module,id,serial)
+    controlPrefix=try await prepareCompanion(module,id,serial)
    }
    guard valid(module,id) else{return}
-   if module == .microphone {try await startAudio(id,serial,settings)}
-   else if module == .phoneInternet {await stop(.macInternet);guard owned[.macInternet]==nil else{throw LinkError.failure("DIRECTION_CLEANUP_PENDING","反向供网资源未恢复；先重试停止")};try await startNCM(id,serial,settings)}
-   else {await stop(.phoneInternet);guard owned[.phoneInternet]==nil else{throw LinkError.failure("DIRECTION_CLEANUP_PENDING","手机供网资源未恢复；先重试停止")};try await startReverse(id,serial,settings)}
+   if module == .microphone {try await startAudio(id,serial,settings,controlPrefix:controlPrefix)}
+   else if module == .phoneInternet {await stop(.macInternet);guard owned[.macInternet]==nil else{throw LinkError.failure("DIRECTION_CLEANUP_PENDING","反向供网资源未恢复；先重试停止")};try await startNCM(id,serial,settings,controlPrefix:controlPrefix)}
+   else {await stop(.phoneInternet);guard owned[.phoneInternet]==nil else{throw LinkError.failure("DIRECTION_CLEANUP_PENDING","手机供网资源未恢复；先重试停止")};try await startReverse(id,serial,settings,controlPrefix:controlPrefix)}
    log(module.rawValue,"sessionReady","session=\(id), elapsedMs=\(Int((ProcessInfo.processInfo.systemUptime-began)*1000)), phase=\(module == .microphone ? snapshot.microphone.phase.rawValue : (module == .phoneInternet ? snapshot.phoneInternet.phase.rawValue : snapshot.macInternet.phase.rawValue))")
   }catch {
    guard owned[module]?.id==id,!Task.isCancelled else{return}
@@ -891,24 +929,22 @@ private final class AudioDelivery: @unchecked Sendable {
    status(module,.failed,"操作失败",message,code)
   }
  }
- private func prepareCompanion(_ module:Workspace,_ id:String,_ serial:String) async throws {
+ private static let capabilityCommand=["shell","content","call","--uri","content://com.zjx.usblinkmic.capabilities","--method","capabilities"]
+ private func prepareCompanion(_ module:Workspace,_ id:String,_ serial:String) async throws -> String? {
   let exists=try await adb.run(serial,["shell","pm","list","packages","com.zjx.usblinkmic"])
   guard valid(module,id) else{throw CancellationError()}
   let installed=exists.split(separator:"\n").contains("package:com.zjx.usblinkmic")
-  var compatible=false
   if installed {
-   let capability=try await adb.run(serial,["shell","content","call","--uri","content://com.zjx.usblinkmic.capabilities","--method","capabilities"])
-   compatible=Self.compatibleCompanion(capability)
+   let capability=try await adb.run(serial,Self.capabilityCommand)
+   if Self.compatibleCompanion(capability) {return Self.controlAbstractPrefix(capability)}
   }
-  if !compatible {
-   try await installCompanion(module,serial,phase:.preparing)
-   guard valid(module,id) else{throw CancellationError()}
-   let installed=try await adb.run(serial,["shell","pm","list","packages","com.zjx.usblinkmic"])
-   guard installed.contains("package:com.zjx.usblinkmic") else{throw LinkError.failure("INSTALL_NOT_CONFIRMED","未能复查配套App安装")}
-  }
-  let capability=try await adb.run(serial,["shell","content","call","--uri","content://com.zjx.usblinkmic.capabilities","--method","capabilities"])
+  try await installCompanion(module,serial,phase:.preparing)
+  guard valid(module,id) else{throw CancellationError()}
+  let packages=try await adb.run(serial,["shell","pm","list","packages","com.zjx.usblinkmic"])
+  guard packages.contains("package:com.zjx.usblinkmic") else{throw LinkError.failure("INSTALL_NOT_CONFIRMED","未能复查配套App安装")}
+  let capability=try await adb.run(serial,Self.capabilityCommand)
   guard Self.compatibleCompanion(capability) else{throw LinkError.failure("APP_INCOMPATIBLE","配套App未报告所需协议与运行时能力；未强行降级或卸载数据")}
-
+  return Self.controlAbstractPrefix(capability)
  }
  private func installCompanion(_ module:Workspace,_ serial:String,phase:TaskPhase) async throws {
   let apk=root.appendingPathComponent("companion.apk")
@@ -929,11 +965,24 @@ private final class AudioDelivery: @unchecked Sendable {
         let revision=Int(text[range].split(separator:"=").last ?? "") else{return false}
   return revision>=Capabilities.runtimeRevision && text.contains("controlComponent=\(Capabilities.androidControlComponent)") && text.range(of:#"controlRevision=1(?:[,}\s])"#,options:.regularExpression) != nil
  }
- private func launchPhone(_ module:Workspace,_ id:String,_ serial:String,_ settings:Settings,_ mode:String) async throws {
-  let forward=try await adb.run(serial,["forward","tcp:0","tcp:\(settings.controlPort)"])
+ static func controlAbstractPrefix(_ text:String) -> String? {
+  guard let match=text.range(of:#"(?:^|[\[{,\s])controlAbstractPrefix=[A-Za-z0-9._-]{1,102}(?=\s*(?:$|[,}\]]))"#,options:.regularExpression) else{return nil}
+  return text[match].split(separator:"=").last.map(String.init)
+ }
+ private func preparePhoneControlAccess(serial:String,module:String,usesTCP:Bool) async -> String? {
+  if usesTCP {
+   do {_ = try await adb.run(serial,["shell","cmd","deviceidle","tempwhitelist","-d","30000","com.zjx.usblinkmic"],timeout:3,cancellable:quitting)}
+   catch {log(module,"controlDozeExemptionUnavailable",error.localizedDescription)}
+  }
+  do {return try await adb.run(serial,Self.capabilityCommand,timeout:3,cancellable:quitting)}
+  catch {log(module,"controlWakeUnavailable",error.localizedDescription);return nil}
+ }
+ private func launchPhone(_ module:Workspace,_ id:String,_ serial:String,_ settings:Settings,_ mode:String,controlPrefix:String?) async throws {
+  let remote=controlPrefix.map {"localabstract:\($0)\(settings.controlPort)"} ?? "tcp:\(settings.controlPort)"
+  let forward=try await adb.run(serial,["forward","tcp:0",remote])
   guard let port=Int(forward) else{throw LinkError.failure("CONTROL_FORWARD","无法建立本会话控制通道")}
   guard valid(module,id) else{_ = try await adb.run(serial,["forward","--remove","tcp:\(port)"],timeout:3);throw CancellationError()}
-  owned[module]?.controlForward=port;owned[module]?.controlTarget=settings.controlPort;owned[module]?.controlComponent=Capabilities.androidControlComponent;try saveJournal()
+  owned[module]?.controlForward=port;owned[module]?.controlTarget=settings.controlPort;owned[module]?.controlRemote=remote;owned[module]?.controlComponent=Capabilities.androidControlComponent;try saveJournal()
   let audio=settings.audio
   let sessionToken=owned[module]?.token ?? settings.pairingCode
   // NEW_TASK|MULTIPLE_TASK executes the protected transient entry every time.
@@ -946,29 +995,29 @@ private final class AudioDelivery: @unchecked Sendable {
   // am start completes before onNewIntent registers the new request. Wait for the
   // authenticated session, without treating the previous control server as a protocol mismatch.
   var deadline=ProcessInfo.processInfo.systemUptime+8
-  var checkedTransport=false
+  var extendedDeadline=false
   while valid(module,id) {
-   do{_ = try await poll(module,id);return}
+   do{_ = try await poll(module,id,recoverTimeout:false);return}
    catch {
-    guard ProcessInfo.processInfo.systemUptime<deadline else{throw error}
-    guard case LinkError.failure(let code,_) = error,["CONTROL_SESSION_PENDING","CONTROL_CONNECT","CONTROL_SEND","CONTROL_TIMEOUT"].contains(code) else{throw error}
-    log(module.rawValue,"controlRegistrationPending","等待本次会话登记：\(code)")
-    if code=="CONTROL_TIMEOUT",!checkedTransport {
-     checkedTransport=true
+    guard case LinkError.failure(let code,_) = error,["CONTROL_SESSION_PENDING","CONTROL_CONNECT","CONTROL_SEND","CONTROL_CLOSED","CONTROL_TIMEOUT"].contains(code) else{throw error}
+    if code=="CONTROL_TIMEOUT",remote.hasPrefix("tcp:") {
+     legacyControlPreparedAt[id]=nil
      if try await recoverStalledADB(serial,module:module.rawValue) {
       guard valid(module,id) else{throw CancellationError()}
-      try await ensureControlForward(serial:serial,port:port,target:settings.controlPort)
-      deadline=ProcessInfo.processInfo.systemUptime+8
+      try await ensureControlForward(serial:serial,port:port,remote:remote)
+      if !extendedDeadline {deadline=ProcessInfo.processInfo.systemUptime+8;extendedDeadline=true}
      }
     }
+    guard ProcessInfo.processInfo.systemUptime<deadline else{throw error}
+    log(module.rawValue,"controlRegistrationPending","等待本次会话登记：\(code)")
    }
    try await Task.sleep(nanoseconds:300_000_000)
   }
   throw CancellationError()
  }
- private func poll(_ module:Workspace,_ id:String) async throws -> [String:Any] {
-  guard let session=owned[module],session.id==id,let port=session.controlForward else{throw CancellationError()}
-  let response=try await ControlClient.request(port:port,body:["command":"status","session":id,"token":session.token])
+ private func poll(_ module:Workspace,_ id:String,recoverTimeout:Bool=true) async throws -> [String:Any] {
+  guard let session=owned[module],session.id==id else{throw CancellationError()}
+  let response=try await requestPhoneControl(module,session,body:["command":"status"],recoverTimeout:recoverTimeout)
   guard valid(module,id) else{throw CancellationError()}
   if response["error"] as? String=="AUTH_REQUIRED" {throw LinkError.failure("CONTROL_SESSION_PENDING","手机尚未登记本次会话，请等待应用处理启动请求")}
   guard response["protocol"] as? Int == 4,response["session"] as? String == id else{throw LinkError.failure("PROTOCOL_MISMATCH","手机会话身份或协议不一致")}
@@ -984,7 +1033,29 @@ private final class AudioDelivery: @unchecked Sendable {
   if let error=response["error"] as? String,!error.isEmpty{throw LinkError.failure("PHONE_ERROR",error)}
   return response
  }
- private func startAudio(_ id:String,_ serial:String,_ settings:Settings) async throws {
+ private func requestPhoneControl(_ module:Workspace,_ session:OwnedSession,body:[String:Any],recoverTimeout:Bool=true,refreshAccess:Bool=false) async throws -> [String:Any] {
+  guard let port=session.controlForward,let remote=session.effectiveControlRemote else{throw CancellationError()}
+  let usesTCP=remote.hasPrefix("tcp:")
+  let now=ContinuousClock.now
+  let needsExemption=legacyControlPreparedAt[session.id].map {now-$0 >= .seconds(15)} ?? true
+  if refreshAccess || (usesTCP && needsExemption) {
+   _ = await preparePhoneControlAccess(serial:session.serial,module:module.rawValue,usesTCP:usesTCP)
+   guard valid(module,session.id) else{throw CancellationError()}
+   if usesTCP {legacyControlPreparedAt[session.id]=now}
+  }
+  guard valid(module,session.id) else{throw CancellationError()}
+  var command=body;command["session"]=session.id;command["token"]=session.token
+  do {return try await ControlClient.request(port:port,body:command)}
+  catch LinkError.failure("CONTROL_TIMEOUT",let message) where usesTCP && recoverTimeout {
+   legacyControlPreparedAt[session.id]=nil
+   if valid(module,session.id),try await recoverStalledADB(session.serial,module:module.rawValue) {
+    guard valid(module,session.id) else{throw CancellationError()}
+    try await ensureControlForward(serial:session.serial,port:port,remote:remote)
+   }
+   throw LinkError.failure("CONTROL_TIMEOUT",message)
+  }
+ }
+ private func startAudio(_ id:String,_ serial:String,_ settings:Settings,controlPrefix:String?) async throws {
   let outputErrors=SettingsValidator.outputErrors(settings,outputs:currentOutputs(forceRefresh:true))
   guard outputErrors.isEmpty else{throw LinkError.failure("DRIVER_REQUIRED",outputErrors.joined(separator:"；"))}
   var wifiResolvedTarget: WifiTargetResolution?
@@ -1080,7 +1151,7 @@ private final class AudioDelivery: @unchecked Sendable {
   }
   let reverse="tcp:\(settings.audioPort)"
   _ = try await adb.run(serial,["reverse","--no-rebind",reverse,reverse]);guard valid(.microphone,id) else{_ = try await adb.run(serial,["reverse","--remove",reverse],timeout:3);throw CancellationError()};owned[.microphone]?.reverse=reverse;try saveJournal()
-  try await launchPhone(.microphone,id,serial,settings,"audio")
+  try await launchPhone(.microphone,id,serial,settings,"audio",controlPrefix:controlPrefix)
   var failures=0
   while valid(.microphone,id) {
    do{
@@ -1282,7 +1353,7 @@ private final class AudioDelivery: @unchecked Sendable {
    // Missing telemetry alone must not terminate otherwise flowing audio.
   }
  }
- private func startReverse(_ id:String,_ serial:String,_ settings:Settings) async throws {
+ private func startReverse(_ id:String,_ serial:String,_ settings:Settings,controlPrefix:String?) async throws {
   snapshot.networkState = .preparing
   guard valid(.macInternet,id) else{throw CancellationError()}
   let java=root.appendingPathComponent("runtime/bin/java");let jar=root.appendingPathComponent("relay.jar")
@@ -1294,7 +1365,7 @@ private final class AudioDelivery: @unchecked Sendable {
   p.terminationHandler={ [weak self] _ in Task{@MainActor in guard let self=self,self.valid(.macInternet,id) else{return};await self.stop(.macInternet);self.status(.macInternet,.failed,"转发进程已退出","检查日志并重新启动","RELAY_EXITED")} }
   let reverse="localabstract:usblinkmic-v4"
   _ = try await adb.run(serial,["reverse","--no-rebind",reverse,"tcp:48128"]);guard valid(.macInternet,id) else{_ = try await adb.run(serial,["reverse","--remove",reverse],timeout:3);throw CancellationError()};owned[.macInternet]?.reverse=reverse;try saveJournal()
-  try await launchPhone(.macInternet,id,serial,settings,"vpn")
+  try await launchPhone(.macInternet,id,serial,settings,"vpn",controlPrefix:controlPrefix)
   var failures=0
   while valid(.macInternet,id) {
    do {let s=try await poll(.macInternet,id);failures=0
@@ -1326,7 +1397,7 @@ private final class AudioDelivery: @unchecked Sendable {
   }
   guard valid(.phoneInternet,id) else{throw CancellationError()}
  }
- private func startNCM(_ id:String,_ serial:String,_ settings:Settings) async throws {
+ private func startNCM(_ id:String,_ serial:String,_ settings:Settings,controlPrefix:String?) async throws {
   snapshot.networkState = .preparing
   status(.phoneInternet,.preparing,"检查手机NCM能力","检查USB实际功能、真实共享接口及Mac USB服务；不修改其他网络服务或服务顺序")
   let allDevices=ADB.devices(try await adb.run(nil,["devices"]))
@@ -1342,7 +1413,7 @@ private final class AudioDelivery: @unchecked Sendable {
   let knownDevices=before.union(baselineServices.map{ $0.device })
   log("phoneInternet","macBaseline","interfaces=\(before.sorted()); services=\(baselineServices.map{"\($0.name):\($0.device) [\($0.hardware)]"})")
   owned[.phoneInternet]?.originalInterface=try await NetworkProbe.defaultInterface()
-  try await launchPhone(.phoneInternet,id,serial,settings,"ncm")
+  try await launchPhone(.phoneInternet,id,serial,settings,"ncm",controlPrefix:controlPrefix)
   while valid(.phoneInternet,id) {
    let state=try await poll(.phoneInternet,id)
    if state["cancelled"] as? Bool == true {throw LinkError.failure("USER_CANCELLED","手机取消网络共享")}
@@ -1427,8 +1498,11 @@ private final class AudioDelivery: @unchecked Sendable {
    try await services.diagnostics(service)
    let defaultRoute=try await NetworkProbe.defaultInterface()
    status(.phoneInternet,.running,"已连接","USB共享接口=\(candidate.name)，链路与地址已就绪；系统默认出口=\(defaultRoute ?? "none")")
-   if let session=owned[.phoneInternet],let port=session.controlForward {
-    do{_ = try await ControlClient.request(port:port,body:["command":"ncmState","session":id,"token":session.token,"network":"connected"])}
+   if let session=owned[.phoneInternet],session.id==id,let port=session.controlForward,let remote=session.effectiveControlRemote {
+    do {
+     try await ensureControlForward(serial:serial,port:port,remote:remote)
+     _ = try await requestPhoneControl(.phoneInternet,session,body:["command":"ncmState","network":"connected"],refreshAccess:true)
+    }
     catch{log("phoneInternet","phoneStateDelivery",error.localizedDescription)}
    }
    resumeMicrophoneAfterNetwork()
@@ -1613,7 +1687,7 @@ private final class AudioDelivery: @unchecked Sendable {
     let mappings=try await adb.run(nil,["forward","--list"],timeout:3,cancellable:quitting)
     let local="tcp:\(port)"
     if mappings.split(separator:"\n").contains(where:{$0.split(whereSeparator:{$0.isWhitespace}).contains(Substring(local))}) {
-     guard let target=s.controlTarget,ADB.ownsMapping(mappings,serial:s.serial,local:local,remote:"tcp:\(target)") else{throw LinkError.failure("OWNERSHIP_CHANGED","控制转发归属已改变，未删除")}
+     guard let remote=s.effectiveControlRemote,ADB.ownsMapping(mappings,serial:s.serial,local:local,remote:remote) else{throw LinkError.failure("OWNERSHIP_CHANGED","控制转发归属已改变，未删除")}
      try checkCleanupAllowed()
      _ = try await adb.run(s.serial,["forward","--remove",local],timeout:3,cancellable:quitting)
     }
@@ -1661,10 +1735,10 @@ private final class AudioDelivery: @unchecked Sendable {
    remaining.relayPID=nil;remaining.relayExecutable=nil
   }
   try checkCleanupAllowed()
-  if let port=s.controlForward,let target=s.controlTarget {
+  if let port=s.controlForward,let remote=s.effectiveControlRemote {
    let local="tcp:\(port)"
    let mappings=try await adb.run(nil,["forward","--list"],timeout:3,cancellable:quitting)
-   if ADB.ownsMapping(mappings,serial:s.serial,local:local,remote:"tcp:\(target)") {
+   if ADB.ownsMapping(mappings,serial:s.serial,local:local,remote:remote) {
     try checkCleanupAllowed()
     _ = try await adb.run(nil,["forward","--remove",local],timeout:3,cancellable:quitting)
    }
@@ -1673,8 +1747,11 @@ private final class AudioDelivery: @unchecked Sendable {
  }
  private func cancelPhone(_ s:OwnedSession, repairingCompanion:Bool) async throws {
   try checkCleanupAllowed()
-  guard let port=s.controlForward,let target=s.controlTarget,(1...65535).contains(port),(1...65535).contains(target) else{throw LinkError.failure("CONTROL_FORWARD","取消回执缺少有效控制端口")}
-  try await ensureControlForward(serial:s.serial,port:port,target:target)
+  guard let port=s.controlForward,let target=s.controlTarget,let remote=s.effectiveControlRemote,(1...65535).contains(port),(1...65535).contains(target) else{throw LinkError.failure("CONTROL_FORWARD","取消回执缺少有效控制端口")}
+  let usesTCP=remote.hasPrefix("tcp:")
+  try await ensureControlForward(serial:s.serial,port:port,remote:remote)
+  var capabilities=await preparePhoneControlAccess(serial:s.serial,module:s.module,usesTCP:usesTCP)
+  try checkCleanupAllowed()
   func acknowledged(_ response:[String:Any])->Bool {response["protocol"] as? Int==4 && response["session"] as? String==s.id && response["cancelAccepted"] as? Bool==true && response["producerStopped"] as? Bool==true}
   var accepted=false
   do {
@@ -1683,14 +1760,14 @@ private final class AudioDelivery: @unchecked Sendable {
    if acknowledged(response) {log(s.module,"cancelAcknowledged","取消已接受，生产者已停止；继续恢复资源");return}
   } catch {
    log(s.module,"cancelControlPending",error.localizedDescription)
-   if !quitting,case LinkError.failure("CONTROL_TIMEOUT",_)=error,
+   if usesTCP,!quitting,case LinkError.failure("CONTROL_TIMEOUT",_)=error,
       try await recoverStalledADB(s.serial,module:s.module) {
-    try await ensureControlForward(serial:s.serial,port:port,target:target)
+    try await ensureControlForward(serial:s.serial,port:port,remote:remote)
+    capabilities=await preparePhoneControlAccess(serial:s.serial,module:s.module,usesTCP:usesTCP)
    }
   }
   try checkCleanupAllowed()
   if !accepted {
-   let capabilityCommand=["shell","content","call","--uri","content://com.zjx.usblinkmic.capabilities","--method","capabilities"]
    var reinstalled=false
    if repairingCompanion,!quitting,let module=Workspace(rawValue:s.module) {
     let packages=try await adb.run(s.serial,["shell","pm","list","packages","com.zjx.usblinkmic"],timeout:4)
@@ -1701,9 +1778,12 @@ private final class AudioDelivery: @unchecked Sendable {
     }
    }
    try checkCleanupAllowed()
-   let capabilities=try await adb.run(s.serial,capabilityCommand,timeout:3,cancellable:quitting)
+   if reinstalled {capabilities=await preparePhoneControlAccess(serial:s.serial,module:s.module,usesTCP:usesTCP)}
+   let capability:String
+   if let capabilities {capability=capabilities}
+   else {capability=try await adb.run(s.serial,Self.capabilityCommand,timeout:3,cancellable:quitting)}
    try checkCleanupAllowed()
-   let compatible=Self.compatibleCompanion(capabilities)
+   let compatible=Self.compatibleCompanion(capability)
    guard !reinstalled || compatible else{throw LinkError.failure("APP_INCOMPATIBLE","配套App未报告恢复会话所需的协议与能力")}
    let component=compatible ? Capabilities.androidControlComponent:(s.controlComponent ?? Capabilities.legacyAndroidControlComponent)
    let launch=try await adb.run(s.serial,["shell","am","start","-f","0x18000000","-n",component,"--es","mode","cancel","--es","session",s.id,"--es","token",s.token,"--ei","controlPort",String(target)],timeout:4,cancellable:quitting)
@@ -1715,16 +1795,22 @@ private final class AudioDelivery: @unchecked Sendable {
   repeat {
    try checkCleanupAllowed()
    do {if acknowledged(try await ControlClient.request(port:port,body:["command":"status","session":s.id,"token":s.token])) {log(s.module,"cancelAcknowledged","手机已确认本次取消");return}}
-   catch {log(s.module,"cancelReceiptPending",error.localizedDescription)}
+   catch {
+    log(s.module,"cancelReceiptPending",error.localizedDescription)
+    if usesTCP,!quitting,case LinkError.failure("CONTROL_TIMEOUT",_)=error,try await recoverStalledADB(s.serial,module:s.module) {
+     try await ensureControlForward(serial:s.serial,port:port,remote:remote)
+     _ = await preparePhoneControlAccess(serial:s.serial,module:s.module,usesTCP:true)
+    }
+   }
    try checkCleanupAllowed()
    try await Task.sleep(nanoseconds:300_000_000)
   }while ProcessInfo.processInfo.systemUptime<deadline
   throw LinkError.failure("STOP_NOT_ACKNOWLEDGED","手机未确认取消；保留控制通道与恢复记录，请重试停止")
  }
- private func ensureControlForward(serial:String,port:Int,target:Int) async throws {
+ private func ensureControlForward(serial:String,port:Int,remote:String) async throws {
   let mappings=try await adb.run(nil,["forward","--list"],timeout:3,cancellable:quitting)
   try checkCleanupAllowed()
-  let local="tcp:\(port)",remote="tcp:\(target)"
+  let local="tcp:\(port)"
   if ADB.ownsMapping(mappings,serial:serial,local:local,remote:remote) {return}
   guard !mappings.split(separator:"\n").contains(where:{$0.split(whereSeparator:{$0.isWhitespace}).dropFirst().first==Substring(local)}) else{
    throw LinkError.failure("OWNERSHIP_CHANGED","控制端口已被其他会话使用")
@@ -1744,9 +1830,10 @@ private final class AudioDelivery: @unchecked Sendable {
    try checkCleanupAllowed()
    guard !quitting else{throw CancellationError()}
    log(module,"adbTransportReconnect","ADB 命令通道超时，重连本次会话的手机")
+   recoveryTransportReconnectUntil[serial]=ProcessInfo.processInfo.systemUptime+35
    _ = try await adb.run(serial,["reconnect"],timeout:3,cancellable:true)
   }
-  let deadline=ProcessInfo.processInfo.systemUptime+12
+  let deadline=ProcessInfo.processInfo.systemUptime+25
   repeat {
    try Task.checkCancellation()
    try checkCleanupAllowed()
@@ -1804,6 +1891,7 @@ private final class AudioDelivery: @unchecked Sendable {
   let began=ProcessInfo.processInfo.systemUptime
   let wasActive=(activeSessions[module]==session.id)
   activeSessions[module]=nil
+  legacyControlPreparedAt[session.id]=nil
   if quitting {shutdownCleanupAttempted.insert(module)}
   defer{log(module.rawValue,"stopDuration","session=\(session.id), source=\(source.rawValue), elapsed=\(String(format:"%.3f",ProcessInfo.processInfo.systemUptime-began))s, resourcesRemaining=\(owned[module] != nil)");stopping.remove(module);stopJobs[module]=nil}
   status(module,.stopping,"正在停止")

@@ -17,8 +17,18 @@ public enum ControlClient {
     var sent=0
     while sent<data.count {let n=data.withUnsafeBytes {Darwin.send(fd,$0.baseAddress!.advanced(by:sent),data.count-sent,0)};if n<=0 {continuation.resume(throwing:LinkError.failure("CONTROL_SEND","控制命令发送失败"));return};sent+=n}
     var received=Data();var buf=[UInt8](repeating:0,count:1024)
-    while received.count<=8192 {let n=Darwin.recv(fd,&buf,buf.count,0);if n<=0 {break};received.append(contentsOf:buf.prefix(n));if received.contains(10){break}}
-    guard received.count<=8192,let end=received.firstIndex(of:10) else {continuation.resume(throwing:LinkError.failure("CONTROL_TIMEOUT","手机状态响应超时"));return}
+    while received.count<=8192 {
+     let n=Darwin.recv(fd,&buf,buf.count,0)
+     if n<=0 {
+      let code=errno
+      if n<0,code==EINTR {continue}
+      let timeout=n<0 && (code==EAGAIN || code==EWOULDBLOCK)
+      continuation.resume(throwing:timeout ? LinkError.failure("CONTROL_TIMEOUT","手机状态响应超时") : LinkError.failure("CONTROL_CLOSED","手机控制通道尚未就绪或已关闭"))
+      return
+     }
+     received.append(contentsOf:buf.prefix(n));if received.contains(10){break}
+    }
+    guard received.count<=8192,let end=received.firstIndex(of:10) else {continuation.resume(throwing:LinkError.failure("CONTROL_TOO_LARGE","手机状态响应超过长度限制"));return}
     continuation.resume(returning:received.prefix(upTo:end))
    }
   }

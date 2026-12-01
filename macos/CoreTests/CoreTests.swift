@@ -36,6 +36,8 @@ final class CoreTests:XCTestCase {
           conn, _ = server.accept()
           with conn:
               request = json.loads(conn.makefile("rb").readline())
+              if request.get("command") == "stop" and not pathlib.Path(sys.argv[2]).exists():
+                  conn.recv(1)
               if request.get("command") == "status" and pathlib.Path(sys.argv[2]).exists():
                   reply = dict(protocol=4, controlRevision=1, session=request["session"],
                                cancelAccepted=True, producerStopped=True)
