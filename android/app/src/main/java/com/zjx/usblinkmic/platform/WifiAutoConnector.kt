@@ -681,7 +681,8 @@ class WifiAutoConnector(
     }
 
     private fun runSessionLoop(session: ActiveSession) {
-        session.socket.soTimeout = minOf(heartbeatIntervalMs.toInt(), 2000).coerceAtLeast(100)
+        val desiredTimeout = minOf(responseTimeoutBudgetMs, maxOf(heartbeatIntervalMs + 1000L, 100L))
+        session.socket.soTimeout = desiredTimeout.coerceIn(100L, Int.MAX_VALUE.toLong()).toInt()
 
         // Start keepalive heartbeat sender
         val heartbeatThread = thread(name = "linkmic-heartbeat-${session.generation}", isDaemon = true) {
@@ -760,8 +761,11 @@ class WifiAutoConnector(
                         session.lastValidResponseTimeMs = monotonicClock()
                         session.expectedServerSeq++
                         if (state == "streaming") {
+                            val wasStreaming = session.isStreaming
                             session.isStreaming = true
-                            postOnMain { refreshSnapshot() }
+                            if (!wasStreaming || Runtime.state.value.wifiAuto.phase != WifiAutoPhase.STREAMING) {
+                                postOnMain { refreshSnapshot() }
+                            }
                         } else if (state == "ended") {
                             if (session.isStreaming || session.sessionID.isNotBlank()) {
                                 session.audioEpoch++

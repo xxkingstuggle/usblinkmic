@@ -2,6 +2,17 @@
 
 统一检查入口为 `bash scripts/validate.sh`。构建环境见[开发指南](development.md)，完整场景见[验收矩阵](acceptance.md)。
 
+## Android 全类静态性能排查与低占用优化（2026-12-18）
+
+- **全量静态排查范围**：逐一排查 `android/app/src/main/java/com/zjx/usblinkmic/` 全部 17 个 Kotlin/Java 源码文件、`AndroidManifest.xml`、`build.gradle.kts` 及 `third_party/gnirehtet-android`，不改动跨平台协议字段与行为语义。
+- **核心性能问题与修复（分支 `fix/cpu-and-menubar-perf`）**：
+  1. **Compose 整页 5Hz 重组与后台/非麦克风页音频计量开销**：新增 `AudioMeterState` 与独立状态槽 `Runtime.audioMeter`；`MicrophoneService` 200ms 计量改为写入 `Runtime.updateAudioMeterState`；`LinkMicScreen` 通过叶节点 `LiveAudioMeterSection` 局部读取计量，并在切离麦克风页签时通过 `DisposableEffect` 更新 `Runtime.setAudioMeterTabVisible(false)` 停算 RMS/波形；`Runtime.update` / `updateAudio` 增加相等性短路去重。
+  2. **`SocketWriteWatchdog` 4Hz 常驻定时轮询**：将 `250ms` 固定频率 `scheduleWithFixedDelay` 改为按写截止时间自适应单次调度（含 `scheduleToken` 防并发竞态），空闲时 0 定时器唤醒，稳定传流时由 4Hz 降至 <= 0.33Hz（每 3 秒最多 1 次）。
+  3. **音频实时线程/主线程同步落盘阻塞**：将 `Runtime.persist` 与 `clearLogs` 的 256 KB 诊断文件读写及压缩迁至有界单线程守护执行器 `linkmic-diagnostics-io`（独立 `logIoLock`），避免阻塞 `THREAD_PRIORITY_AUDIO` 音频线程与主线程；`handleControl` 改用 `BufferedInputStream(512)` + `ByteArrayOutputStream(256)` 替代逐字节读与 `ArrayList<Byte>` 装箱；`LogRedactor` 增加快路径字符预检，减少常规日志的正则与 `InetAddress` 解析。
+  4. **后台循环与加密/持久化热路径浪费**：`WifiAutoConnector` 调整 `soTimeout` 避开 5 秒心跳期间每 2 秒抛一次 `SocketTimeoutException` 构造堆栈，且 `streaming` 心跳仅在状态变化时刷新主线程快照；`LinkVpnService` 守护线程加入 `runningReported` 去重与 `onDestroy()` 立即 `interrupt()`；`WifiTrustStore` 增加内存缓存避免频繁解析 `SharedPreferences` JSON；`WifiCrypto` 缓存 `secp256r1` 曲线参数与 `SecureRandom`、查表法转十六进制；`LinkMicScreen` 静态缓存主题色板、`DateFormat`、`NumberFormat`、日志筛选/脱敏结果与矢量 `Path`。
+- **门禁与自动化**：`shasum -a 256 -c docs/requirements.sha256`、`python3 scripts/secret-scan.py`（117 个文本文件）通过；Gradle 离线验证 `:app:lintVitalRelease`（0 issues）、`:app:assembleDebug`、`:app:assembleRelease`、`:app:compileDebugAndroidTestKotlin` 全部通过；`:app:testDebugUnitTest` **44/45 通过**（含新增 3 项回归单测：`socketWriteWatchdogSchedulesZeroChecksWhileIdle`、`audioMeterUpdatesAvoidSnapshotChurnAndRespectTabVisibility`、`wifiCryptoHexAndLogRedactorFastPathsPreserveExactSemantics`；唯一失败项为改动前既有基线 `WifiAutoConnectTests.autoConnectPreparesSessionForTrustedMacOverLoopback`）。
+- **未实测项**：本轮 Android 优化仅完成全量静态分析、单元测试、Release vital lint 与 Debug/Release APK 构建验证，**尚未安装到真实 Android 手机进行真机 CPU/电量采样、USB/Wi-Fi 音流与供网实测**；未推送远端或发布 Release。
+
 ## macOS 高 CPU 占用与顶部菜单栏 WindowServer 负载修复与实测（2026-12-18）
 
 - **根因定位（静态分析 + 线上 `sample` 采样）**：

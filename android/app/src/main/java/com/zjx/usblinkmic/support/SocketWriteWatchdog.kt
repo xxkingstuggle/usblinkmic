@@ -13,7 +13,7 @@ class SocketWriteWatchdog(
     val defaultTimeoutMs: Long = DEFAULT_WRITE_TIMEOUT_MS,
     checkIntervalMs: Long = DEFAULT_CHECK_INTERVAL_MS,
     private val clockNs: () -> Long = System::nanoTime,
-    scheduler: ScheduledExecutorService = sharedScheduler,
+    private val scheduler: ScheduledExecutorService = sharedScheduler,
     private val onTimeout: (() -> Unit)? = null
 ) : Closeable {
     companion object {
@@ -30,29 +30,37 @@ class SocketWriteWatchdog(
             }
     }
 
+    private val minCheckIntervalMs = checkIntervalMs.coerceAtLeast(10L)
     private val stateLock = Any()
     private var writeGeneration = 0L
     private var activeWriteGeneration = NO_ACTIVE_WRITE
     private var activeDeadlineNs = NO_DEADLINE
+    private var scheduledCheck: ScheduledFuture<*>? = null
+    private var scheduledForNs = NO_DEADLINE
+    private var scheduleToken = 0L
     @Volatile private var closed = false
     @Volatile private var timedOut = false
-    private val checkTask: ScheduledFuture<*> = scheduler.scheduleWithFixedDelay(
-        ::checkDeadline,
-        checkIntervalMs.coerceAtLeast(10L),
-        checkIntervalMs.coerceAtLeast(10L),
-        TimeUnit.MILLISECONDS
-    )
 
     fun beginWrite(timeoutMs: Long = defaultTimeoutMs) {
         if (closed) return
-        val timeoutNs = TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
-        val deadline = clockNs() + timeoutNs
+        val clampedTimeoutMs = timeoutMs.coerceAtLeast(1L)
+        val timeoutNs = TimeUnit.MILLISECONDS.toNanos(clampedTimeoutMs)
+        val nowNs = clockNs()
+        val deadline = nowNs + timeoutNs
         val effectiveDeadline = if (deadline == NO_DEADLINE) 1L else deadline
         synchronized(stateLock) {
             if (closed) return
             val generation = ++writeGeneration
             activeWriteGeneration = generation
             activeDeadlineNs = effectiveDeadline
+            val existing = scheduledCheck
+            if (existing == null || effectiveDeadline - scheduledForNs < 0L) {
+                existing?.cancel(false)
+                val token = ++scheduleToken
+                val delayMs = maxOf(minCheckIntervalMs, clampedTimeoutMs)
+                scheduledForNs = effectiveDeadline
+                scheduledCheck = scheduler.schedule({ onScheduledCheck(token) }, delayMs, TimeUnit.MILLISECONDS)
+            }
         }
     }
 
@@ -81,6 +89,22 @@ class SocketWriteWatchdog(
 
     fun isClosed(): Boolean = closed
 
+    private fun onScheduledCheck(token: Long) {
+        checkDeadline()
+        synchronized(stateLock) {
+            if (scheduleToken != token) return
+            scheduledCheck = null
+            scheduledForNs = NO_DEADLINE
+            if (closed || activeWriteGeneration == NO_ACTIVE_WRITE) return
+            val remainingNs = activeDeadlineNs - clockNs()
+            val remainingMs = if (remainingNs <= 0L) 1L else (remainingNs + 999_999L) / 1_000_000L
+            val delayMs = maxOf(minCheckIntervalMs, remainingMs)
+            val nextToken = ++scheduleToken
+            scheduledForNs = activeDeadlineNs
+            scheduledCheck = scheduler.schedule({ onScheduledCheck(nextToken) }, delayMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
     internal fun checkDeadline() {
         val observedGeneration: Long
         val observedDeadlineNs: Long
@@ -90,19 +114,25 @@ class SocketWriteWatchdog(
             observedDeadlineNs = activeDeadlineNs
         }
         if (clockNs() - observedDeadlineNs < 0L) return
+        val taskToCancel: ScheduledFuture<*>?
         val shouldTrip = synchronized(stateLock) {
             if (closed || activeWriteGeneration != observedGeneration) {
+                taskToCancel = null
                 false
             } else {
                 closed = true
                 timedOut = true
                 activeWriteGeneration = NO_ACTIVE_WRITE
                 activeDeadlineNs = NO_DEADLINE
+                ++scheduleToken
+                taskToCancel = scheduledCheck
+                scheduledCheck = null
+                scheduledForNs = NO_DEADLINE
                 true
             }
         }
         if (!shouldTrip) return
-        checkTask.cancel(false)
+        taskToCancel?.cancel(false)
         try {
             target.close()
         } catch (_: Throwable) {
@@ -114,18 +144,18 @@ class SocketWriteWatchdog(
     }
 
     override fun close() {
-        val shouldCancel = synchronized(stateLock) {
+        val taskToCancel = synchronized(stateLock) {
             if (closed) {
-                false
+                null
             } else {
                 closed = true
                 activeWriteGeneration = NO_ACTIVE_WRITE
                 activeDeadlineNs = NO_DEADLINE
-                true
+                ++scheduleToken
+                scheduledForNs = NO_DEADLINE
+                scheduledCheck.also { scheduledCheck = null }
             }
         }
-        if (shouldCancel) {
-            checkTask.cancel(false)
-        }
+        taskToCancel?.cancel(false)
     }
 }

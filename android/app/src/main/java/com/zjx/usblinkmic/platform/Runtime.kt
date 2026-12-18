@@ -12,6 +12,8 @@ import com.zjx.usblinkmic.contracts.*
 import com.zjx.usblinkmic.support.*
 import org.json.JSONObject
 import android.util.Log
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -20,12 +22,17 @@ import java.net.ServerSocket
 import java.net.InetAddress
 import java.util.UUID
 import android.os.SystemClock
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 data class Request(val session: String, val token: String, val mode: String, val settings: Settings, @Volatile var cancelled: Boolean = false, @Volatile var accepted: Boolean = false, @Volatile var error: String = "")
 object Runtime {
+ private val TOKEN_REGEX = Regex("[a-fA-F0-9]{32}")
  val state = mutableStateOf(AppSnapshot())
+ val audioMeter = mutableStateOf(AudioMeterState())
  val requests = ConcurrentHashMap<String, Request>()
  val cancelledSessions = ConcurrentHashMap<String, String>()
  @Volatile var audioRequest: Request? = null
@@ -60,7 +67,18 @@ object Runtime {
  private val rateLimitLastMs = ConcurrentHashMap<String, Long>()
  private val rateLimitSuppressed = ConcurrentHashMap<String, Int>()
  @Volatile private var audioUiVisible = false
+ @Volatile private var audioMeterTabVisible = true
  @Volatile var wifiAutoConnector: WifiAutoConnector? = null
+ private val logIoLock = Any()
+ private val logIoExecutor = ThreadPoolExecutor(
+  1,
+  1,
+  0L,
+  TimeUnit.MILLISECONDS,
+  ArrayBlockingQueue(128),
+  { runnable -> Thread(runnable, "linkmic-diagnostics-io").apply { isDaemon = true } },
+  ThreadPoolExecutor.DiscardOldestPolicy()
+ )
 
  fun getWifiAutoConnector(context: Context): WifiAutoConnector {
   val existing = wifiAutoConnector
@@ -76,8 +94,10 @@ object Runtime {
   }
  }
  private data class PendingAudioMeter(val request: Request, val update: (AppSnapshot) -> AppSnapshot)
+ private data class PendingAudioMeterState(val request: Request, val meter: AudioMeterState)
  private val audioMeterLock = Any()
  private var pendingAudioMeter: PendingAudioMeter? = null
+ private var pendingAudioMeterState: PendingAudioMeterState? = null
  private var audioMeterDrainScheduled = false
  private val audioMeterDrain = Runnable { drainAudioMeter() }
 
@@ -163,23 +183,35 @@ object Runtime {
   return clean.indices.filter { selectedIndices.contains(it) }.map { clean[it] }
  }
 
- @Synchronized private fun persist(entry: LogEntry) {
-  val file=diagnosticFile ?: return
+ private fun persistAsync(entry: LogEntry) {
+  if (diagnosticFile == null) return
   try {
-   val row=JSONObject().put("timestamp",entry.timestamp).put("module",entry.module).put("stage",entry.stage).put("message",entry.message)
-   val line = row.toString() + "\n"
-   val lineBytes = line.toByteArray(Charsets.UTF_8).size
-   if(file.exists() && file.length() + lineBytes > 262144) {
-    val compacted = compactDiagnosticsLogLines(file.readLines() + row.toString(), maxBytes = 262144, targetBytes = 196608)
-    val payload = if (compacted.isEmpty()) "" else compacted.joinToString("\n", postfix = "\n")
-    file.writeText(payload, Charsets.UTF_8)
-   } else {
-    file.appendText(line, Charsets.UTF_8)
-   }
-  }catch(e:Exception){Log.e("USBLinkMic","diagnostics write failed: ${e.javaClass.simpleName}")}
+   logIoExecutor.execute { persist(entry) }
+  } catch (_: Throwable) {
+  }
  }
 
- @Synchronized fun exportRedactedLogs(): String {
+ private fun persist(entry: LogEntry) {
+  val file = diagnosticFile ?: return
+  synchronized(logIoLock) {
+   try {
+    val row = JSONObject().put("timestamp", entry.timestamp).put("module", entry.module).put("stage", entry.stage).put("message", entry.message)
+    val line = row.toString() + "\n"
+    val lineBytes = line.toByteArray(Charsets.UTF_8).size
+    if (file.exists() && file.length() + lineBytes > 262144) {
+     val compacted = compactDiagnosticsLogLines(file.readLines() + row.toString(), maxBytes = 262144, targetBytes = 196608)
+     val payload = if (compacted.isEmpty()) "" else compacted.joinToString("\n", postfix = "\n")
+     file.writeText(payload, Charsets.UTF_8)
+    } else {
+     file.appendText(line, Charsets.UTF_8)
+    }
+   } catch (e: Exception) {
+    Log.e("USBLinkMic", "diagnostics write failed: ${e.javaClass.simpleName}")
+   }
+  }
+ }
+
+ fun exportRedactedLogs(): String {
   val entries = state.value.logs
   val header = "# USBLinkMic Android Diagnostics v=${Capabilities.VERSION} rev=${Capabilities.RUNTIME_REVISION} protocol=${Capabilities.PROTOCOL_VERSION} boot=$bootId entries=${entries.size}"
   if (entries.isEmpty()) return header
@@ -189,34 +221,99 @@ object Runtime {
   return "$header\n$body"
  }
 
- @Synchronized fun clearLogs() {
-  try {diagnosticFile?.writeText("");update {it.copy(logs=emptyList())}}
-  catch(e:Exception){Log.e("USBLinkMic","diagnostics clear failed: ${e.javaClass.simpleName}")}
+ fun clearLogs() {
+  update { it.copy(logs = emptyList()) }
+  val file = diagnosticFile ?: return
+  try {
+   logIoExecutor.execute {
+    synchronized(logIoLock) {
+     try { file.writeText("") } catch (e: Exception) { Log.e("USBLinkMic", "diagnostics clear failed: ${e.javaClass.simpleName}") }
+    }
+   }
+  } catch (_: Throwable) {
+   synchronized(logIoLock) {
+    try { file.writeText("") } catch (e: Exception) { Log.e("USBLinkMic", "diagnostics clear failed: ${e.javaClass.simpleName}") }
+   }
+  }
  }
  fun update(block: (AppSnapshot) -> AppSnapshot) {
   val handler = main
   if (handler != null) {
-   handler.post { state.value = block(state.value) }
+   handler.post {
+    val current = state.value
+    val next = block(current)
+    if (next != current) state.value = next
+   }
   } else {
-   state.value = block(state.value)
+   val current = state.value
+   val next = block(current)
+   if (next != current) state.value = next
   }
  }
  fun setAudioUiVisible(visible: Boolean) {
   audioUiVisible = visible
-  if (!visible) synchronized(audioMeterLock) { pendingAudioMeter = null }
+  if (!visible) synchronized(audioMeterLock) { pendingAudioMeter = null; pendingAudioMeterState = null }
  }
- fun isAudioUiVisible(): Boolean = audioUiVisible
+ fun setAudioMeterTabVisible(visible: Boolean) {
+  audioMeterTabVisible = visible
+  if (!visible) synchronized(audioMeterLock) { pendingAudioMeter = null; pendingAudioMeterState = null }
+ }
+ fun isAudioUiVisible(): Boolean = audioUiVisible && audioMeterTabVisible
+ fun resetAudioMeter() {
+  synchronized(audioMeterLock) {
+   pendingAudioMeter = null
+   pendingAudioMeterState = null
+  }
+  val handler = main
+  val empty = AudioMeterState()
+  if (handler != null) {
+   handler.post { if (audioMeter.value != empty) audioMeter.value = empty }
+  } else {
+   if (audioMeter.value != empty) audioMeter.value = empty
+  }
+ }
  fun updateAudio(request: Request, block: (AppSnapshot) -> AppSnapshot) {
   val handler = main
   if (handler != null) {
-   handler.post { if(audioRequest === request && !request.cancelled) state.value = block(state.value) }
+   handler.post {
+    if(audioRequest === request && !request.cancelled) {
+     val current = state.value
+     val next = block(current)
+     if (next != current) state.value = next
+    }
+   }
   } else {
-   if(audioRequest === request && !request.cancelled) state.value = block(state.value)
+   if(audioRequest === request && !request.cancelled) {
+    val current = state.value
+    val next = block(current)
+    if (next != current) state.value = next
+   }
+  }
+ }
+ fun updateAudioMeterState(request: Request, meter: AudioMeterState) {
+  val shouldPost = synchronized(audioMeterLock) {
+   if (!isAudioUiVisible() || audioRequest !== request || request.cancelled) return
+   pendingAudioMeterState = PendingAudioMeterState(request, meter)
+   if (audioMeterDrainScheduled) false else {
+    audioMeterDrainScheduled = true
+    true
+   }
+  }
+  val handler = main
+  if (shouldPost) {
+   if (handler == null) {
+    drainAudioMeter()
+   } else if (!handler.post(audioMeterDrain)) {
+    synchronized(audioMeterLock) {
+     pendingAudioMeterState = null
+     audioMeterDrainScheduled = false
+    }
+   }
   }
  }
  fun updateAudioMeter(request: Request, block: (AppSnapshot) -> AppSnapshot) {
   val shouldPost = synchronized(audioMeterLock) {
-   if (!audioUiVisible || audioRequest !== request || request.cancelled) return
+   if (!isAudioUiVisible() || audioRequest !== request || request.cancelled) return
    pendingAudioMeter = PendingAudioMeter(request, block)
    if (audioMeterDrainScheduled) false else {
     audioMeterDrainScheduled = true
@@ -236,14 +333,26 @@ object Runtime {
   }
  }
  private fun drainAudioMeter() {
-  val pending = synchronized(audioMeterLock) {
-   pendingAudioMeter.also { pendingAudioMeter = null }
+  var pendingSnapshot: PendingAudioMeter? = null
+  var pendingMeter: PendingAudioMeterState? = null
+  synchronized(audioMeterLock) {
+   pendingSnapshot = pendingAudioMeter.also { pendingAudioMeter = null }
+   pendingMeter = pendingAudioMeterState.also { pendingAudioMeterState = null }
   }
-  if (pending != null && audioUiVisible && audioRequest === pending.request && !pending.request.cancelled) {
-   state.value = pending.update(state.value)
+  val meterUpdate = pendingMeter
+  if (meterUpdate != null && isAudioUiVisible() && audioRequest === meterUpdate.request && !meterUpdate.request.cancelled) {
+   if (audioMeter.value != meterUpdate.meter) {
+    audioMeter.value = meterUpdate.meter
+   }
+  }
+  val snapshotUpdate = pendingSnapshot
+  if (snapshotUpdate != null && isAudioUiVisible() && audioRequest === snapshotUpdate.request && !snapshotUpdate.request.cancelled) {
+   val current = state.value
+   val next = snapshotUpdate.update(current)
+   if (next != current) state.value = next
   }
   val shouldPostAgain = synchronized(audioMeterLock) {
-   if (pendingAudioMeter == null) {
+   if (pendingAudioMeter == null && pendingAudioMeterState == null) {
     audioMeterDrainScheduled = false
     false
    } else true
@@ -255,6 +364,7 @@ object Runtime {
    } else if (!handler.post(audioMeterDrain)) {
     synchronized(audioMeterLock) {
      pendingAudioMeter = null
+     pendingAudioMeterState = null
      audioMeterDrainScheduled = false
     }
    }
@@ -270,7 +380,13 @@ object Runtime {
   elapsedMs: Long? = null
  ) {
   var safe=message
-  for(token in requests.values.map{it.token}+cancelledSessions.values) if(token.isNotEmpty())safe=safe.replace(token,"[REDACTED]")
+  for (req in requests.values) {
+   val token = req.token
+   if (token.isNotEmpty() && safe.contains(token)) safe = safe.replace(token, "[REDACTED]")
+  }
+  for (token in cancelledSessions.values) {
+   if (token.isNotEmpty() && safe.contains(token)) safe = safe.replace(token, "[REDACTED]")
+  }
   val activeSession = session ?: when (module) {
    "audio", "wifi", "microphone" -> audioRequest?.session
    "vpn", "macInternet" -> vpnRequest?.session
@@ -288,7 +404,7 @@ object Runtime {
   }.joinToString(" ")
   safe=LogRedactor.redact("$meta | $safe").take(2048)
   val entry=LogEntry(module=module,stage=stage,message=safe)
-  persist(entry)
+  persistAsync(entry)
   try { Log.i("USBLinkMic","$module/$stage: $safe") } catch (_: Throwable) {}
   update {it.copy(logs=(it.logs+entry).takeLast(500))}
  }
@@ -372,13 +488,18 @@ object Runtime {
   logRateLimited(key = "control.requestFailed", module = "control", stage = "requestFailed", message = error.message ?: error.javaClass.simpleName)
  }
  private fun handleControl(appContext: Context, input: InputStream, output: OutputStream) {
-  val bytes = ArrayList<Byte>()
-  while (bytes.size <= 8192) { val byte = input.read(); if (byte < 0 || byte == 10) break; bytes.add(byte.toByte()) }
-  require(bytes.size <= 8192) { "CONTROL_TOO_LARGE" }
-  val command = JSONObject(bytes.toByteArray().toString(Charsets.UTF_8))
+  val buffered = BufferedInputStream(input, 512)
+  val bytes = ByteArrayOutputStream(256)
+  while (bytes.size() <= 8192) {
+   val byte = buffered.read()
+   if (byte < 0 || byte == 10) break
+   bytes.write(byte)
+  }
+  require(bytes.size() <= 8192) { "CONTROL_TOO_LARGE" }
+  val command = JSONObject(bytes.toString(Charsets.UTF_8.name()))
   val reply = synchronized(controlCommandLock) { controlResponse(appContext, command) }
   reply.put("controlRevision",Capabilities.CONTROL_REVISION)
-  output.write((reply.toString() + "\n").toByteArray())
+  output.write((reply.toString() + "\n").toByteArray(Charsets.UTF_8))
  }
  private fun controlResponse(appContext: Context, command: JSONObject): JSONObject {
   if (command.optInt("controlRevision",-1)!=Capabilities.CONTROL_REVISION) return JSONObject().put("error","CONTROL_REVISION_MISMATCH")
@@ -416,6 +537,7 @@ object Runtime {
   request.cancelled = true
   log(request.mode, "stop", "停止会话 mode=${request.mode}", session = request.session, source = source)
   update { when(request.mode){"ncm" -> it.copy(phoneInternet=ModuleStatus());"vpn" -> it.copy(macInternet=ModuleStatus());else -> if(audioRequest === request || audioRequest == null) it.copy(microphone=ModuleStatus(),level=0.0,waveform=emptyList(),controlledByMac=false) else it} }
+  if (request.mode == "audio" || request.mode == "wifi") resetAudioMeter()
   when(request.mode) {
    "audio", "wifi" -> if(audioRequest === request) {
     context.stopService(Intent(context, MicrophoneService::class.java))
@@ -435,6 +557,7 @@ object Runtime {
     current.error = error
    }
    audioRequest = null
+   resetAudioMeter()
    update {
     if (it.microphone.phase != TaskPhase.FAILED) {
      it.copy(microphone = ModuleStatus(), level = 0.0, waveform = emptyList(), controlledByMac = false)
@@ -446,7 +569,7 @@ object Runtime {
  fun handleAdbCancel(context: Context, intent: Intent): Boolean {
   val session = intent.getStringExtra("session") ?: return false
   val token = intent.getStringExtra("token") ?: return false
-  if (!token.matches(Regex("[a-fA-F0-9]{32}")) || session.isBlank() || session.length > 64) {
+  if (!TOKEN_REGEX.matches(token) || session.isBlank() || session.length > 64) {
    log("control", "invalidCommand", "会话标识或凭据格式无效", session = session, source = "adb", errorCode = "INVALID_COMMAND")
    return false
   }

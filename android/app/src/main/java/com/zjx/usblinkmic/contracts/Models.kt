@@ -63,6 +63,7 @@ data class WifiAutoSnapshot(
 
 data class ModuleStatus(val phase: TaskPhase = TaskPhase.STOPPED, val stage: String = "已停止", val detail: String = "", val errorCode: String? = null)
 data class LogEntry(val timestamp: Long = System.currentTimeMillis(), val module: String, val stage: String, val message: String)
+data class AudioMeterState(val level: Double = 0.0, val waveform: List<Double> = emptyList(), val frames: Long = 0L)
 
 data class AppSnapshot(
  val microphone: ModuleStatus = ModuleStatus(),

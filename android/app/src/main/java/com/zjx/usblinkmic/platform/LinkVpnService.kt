@@ -12,6 +12,7 @@ class LinkVpnService : VpnService() {
  private var tun:ParcelFileDescriptor?=null
  private var forwarder:Forwarder?=null
  private var request:Request?=null
+ @Volatile private var stateThread:Thread?=null
  @Volatile private var closed=false
  @Volatile private var tunnelConnected=false
  override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
@@ -40,7 +41,7 @@ class LinkVpnService : VpnService() {
     };true
    }
    forwarder=Forwarder(this,tun!!.fileDescriptor,RelayTunnelListener(handler));forwarder!!.forward()
-   thread(name="linkmic-vpn-state") {connectionLoop(r)}
+   stateThread=thread(name="linkmic-vpn-state", isDaemon = true) {connectionLoop(r)}
   }catch(e:Exception){Runtime.fail(r,e.message ?: "VPN_FAILED");stopSelf()}
   return START_NOT_STICKY
  }
@@ -48,6 +49,7 @@ class LinkVpnService : VpnService() {
   val cm=getSystemService(ConnectivityManager::class.java)
   var startup=0
   var connectedLogged=false
+  var runningReported=false
   val startMs=SystemClock.elapsedRealtime()
   var lastHealthMs=startMs
   while(!closed && !r.cancelled && Runtime.vpnRequest===r){
@@ -62,11 +64,16 @@ class LinkVpnService : VpnService() {
      lastHealthMs=nowMs
      Runtime.log("vpn","healthSummary","tunnelConnected=true vpnActive=true",session=r.session,elapsedMs=(nowMs-startMs).coerceAtLeast(0L))
     }
-    if(!closed && !r.cancelled)Runtime.update{it.copy(macInternet=ModuleStatus(TaskPhase.RUNNING,"隧道已建立","VPN接口与USB转发隧道已就绪；外网连通取决于Mac当前出口"))}
+    if(!runningReported && !closed && !r.cancelled){
+     runningReported=true
+     Runtime.update{it.copy(macInternet=ModuleStatus(TaskPhase.RUNNING,"隧道已建立","VPN接口与USB转发隧道已就绪；外网连通取决于Mac当前出口"))}
+    }
     Thread.sleep(5000)
+   }catch(_:InterruptedException){
+    return
    }catch(e:Exception){if(!closed && !r.cancelled){Runtime.fail(r,"VPN_CONNECTION: ${e.message}",source="vpn");stopSelf()};return}
   }
  }
  override fun onRevoke(){request?.let{Runtime.fail(it,"VPN_REVOKED: 系统收回VPN授权",source="system")};stopSelf();super.onRevoke()}
- override fun onDestroy(){closed=true;request?.let{Runtime.log("vpn","sessionEnd","VPN服务结束 cancelled=${it.cancelled} error=${it.error.ifBlank{"none"}}",session=it.session)};try{forwarder?.stop()}catch(e:Exception){Runtime.log("vpn","cleanup",e.message ?: "转发关闭异常")};forwarder=null;try{tun?.close()}catch(e:Exception){Runtime.log("vpn","cleanup",e.message ?: "VPN关闭异常")};tun=null;request?.cancelled=true;if(Runtime.vpnRequest===request)Runtime.vpnRequest=null;Runtime.update{if(it.macInternet.phase==TaskPhase.FAILED)it else it.copy(macInternet=ModuleStatus())};super.onDestroy()}
+ override fun onDestroy(){closed=true;stateThread?.interrupt();stateThread=null;request?.let{Runtime.log("vpn","sessionEnd","VPN服务结束 cancelled=${it.cancelled} error=${it.error.ifBlank{"none"}}",session=it.session)};try{forwarder?.stop()}catch(e:Exception){Runtime.log("vpn","cleanup",e.message ?: "转发关闭异常")};forwarder=null;try{tun?.close()}catch(e:Exception){Runtime.log("vpn","cleanup",e.message ?: "VPN关闭异常")};tun=null;request?.cancelled=true;if(Runtime.vpnRequest===request)Runtime.vpnRequest=null;Runtime.update{if(it.macInternet.phase==TaskPhase.FAILED)it else it.copy(macInternet=ModuleStatus())};super.onDestroy()}
 }

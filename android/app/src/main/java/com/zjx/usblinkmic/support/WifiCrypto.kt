@@ -11,14 +11,33 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 object WifiCrypto {
-    fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    private val secureRandom = SecureRandom()
+    private val secp256r1Params: ECParameterSpec by lazy {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"))
+        (kpg.generateKeyPair().public as ECPublicKey).params
+    }
+
+    fun hex(bytes: ByteArray): String {
+        val chars = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            chars[i * 2] = HEX_CHARS[v ushr 4]
+            chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(chars)
+    }
 
     fun bytes(fromHex: String): ByteArray? {
         val trimmed = fromHex.trim()
         if (trimmed.length % 2 != 0 || trimmed.isEmpty()) return null
         return try {
             ByteArray(trimmed.length / 2) { i ->
-                trimmed.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                val hi = Character.digit(trimmed[i * 2], 16)
+                val lo = Character.digit(trimmed[i * 2 + 1], 16)
+                if (hi < 0 || lo < 0) throw IllegalArgumentException("Invalid hex")
+                ((hi shl 4) or lo).toByte()
             }
         } catch (_: Exception) {
             null
@@ -27,7 +46,7 @@ object WifiCrypto {
 
     fun randomHex(byteCount: Int = 16): String {
         val bytes = ByteArray(byteCount)
-        SecureRandom().nextBytes(bytes)
+        secureRandom.nextBytes(bytes)
         return hex(bytes)
     }
 
@@ -82,10 +101,7 @@ object WifiCrypto {
         val y = BigInteger(1, raw.copyOfRange(33, 65))
         val point = ECPoint(x, y)
 
-        val kpg = KeyPairGenerator.getInstance("EC")
-        kpg.initialize(ECGenParameterSpec("secp256r1"))
-        val dummy = kpg.generateKeyPair().public as ECPublicKey
-        val spec = ECPublicKeySpec(point, dummy.params)
+        val spec = ECPublicKeySpec(point, secp256r1Params)
         return KeyFactory.getInstance("EC").generatePublic(spec)
     }
 

@@ -25,6 +25,9 @@ import com.zjx.usblinkmic.support.WifiTrustStore
 import com.zjx.usblinkmic.ui.LinkMicScreen
 
 class MainActivity : ComponentActivity() {
+ companion object {
+  private val TOKEN_REGEX = Regex("[a-fA-F0-9]{32}")
+ }
  private var pending: Request? = null
  private lateinit var trustStore: WifiTrustStore
  private lateinit var wifiAutoConnector: WifiAutoConnector
@@ -56,7 +59,7 @@ class MainActivity : ComponentActivity() {
   }
   wifiAutoConnector = connector
   pending=savedInstanceState?.getString("pendingSession")?.let { Runtime.requests[it] }
-  setContent { LinkMicScreen(Runtime.state.value, ::action) }
+  setContent { LinkMicScreen(Runtime.state.value, ::action, meterState = Runtime.audioMeter) }
   receive(intent)
  }
  override fun onStart() {
@@ -90,7 +93,7 @@ class MainActivity : ComponentActivity() {
   }
   val session=intent.getStringExtra("session") ?: return
   val token=intent.getStringExtra("token").orEmpty()
-  val validToken=if(mode=="wifi") (token.isEmpty() || token.matches(Regex("[a-fA-F0-9]{32}"))) else token.matches(Regex("[a-fA-F0-9]{32}"))
+  val validToken=if(mode=="wifi") (token.isEmpty() || TOKEN_REGEX.matches(token)) else TOKEN_REGEX.matches(token)
   if(!validToken || session.isBlank() || session.length>64) {Runtime.log("control","invalidCommand","会话标识或凭据格式无效",session=session,source="adb",errorCode="INVALID_COMMAND");return}
   if(mode !in listOf("audio","vpn","ncm","wifi") || (token.isNotEmpty() && Runtime.cancelledSessions[session]==token)) return
   if(mode=="wifi") {

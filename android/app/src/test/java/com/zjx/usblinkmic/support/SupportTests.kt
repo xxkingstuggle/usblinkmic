@@ -4,10 +4,12 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import com.zjx.usblinkmic.contracts.AppSnapshot
+import com.zjx.usblinkmic.contracts.AudioMeterState
 import com.zjx.usblinkmic.contracts.AudioParameters
 import com.zjx.usblinkmic.contracts.Settings
 import com.zjx.usblinkmic.platform.CapabilityProvider
 import com.zjx.usblinkmic.platform.NcmShellCommand
+import com.zjx.usblinkmic.platform.Request
 import com.zjx.usblinkmic.platform.Runtime
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -514,6 +516,76 @@ class SupportTests {
         assertTrue("Compacted log must stay within budget, got $totalBytes", totalBytes <= 2000)
         assertTrue("Critical start/failed entries must be preserved across compaction", compacted.any { it.contains("macStart") || it.contains("HANDSHAKE_REJECTED") })
         assertTrue("Newest tail entry must be retained", compacted.last().contains("telemetry 59"))
+    }
+
+    @Test
+    fun socketWriteWatchdogSchedulesZeroChecksWhileIdle() {
+        val clockReads = AtomicInteger(0)
+        val scheduler = ScheduledThreadPoolExecutor(1)
+        val watchdog = SocketWriteWatchdog(
+            target = Closeable { },
+            defaultTimeoutMs = 200L,
+            checkIntervalMs = 20L,
+            clockNs = {
+                clockReads.incrementAndGet()
+                System.nanoTime()
+            },
+            scheduler = scheduler
+        )
+        try {
+            Thread.sleep(100L)
+            assertEquals("Idle watchdog must not wake up and poll clock", 0, clockReads.get())
+            assertEquals("Idle watchdog must not enqueue periodic tasks", 0, scheduler.queue.size)
+        } finally {
+            watchdog.close()
+            scheduler.shutdownNow()
+        }
+    }
+
+    @Test
+    fun audioMeterUpdatesAvoidSnapshotChurnAndRespectTabVisibility() {
+        val request = Request(
+            session = "meter-session-1",
+            token = "0123456789abcdef0123456789abcdef",
+            mode = "audio",
+            settings = Settings(),
+            accepted = true
+        )
+        Runtime.audioRequest = request
+        Runtime.resetAudioMeter()
+        Runtime.setAudioUiVisible(true)
+        Runtime.setAudioMeterTabVisible(true)
+        try {
+            val snapshotBefore = Runtime.state.value
+            val meter = AudioMeterState(level = 0.42, waveform = listOf(0.2, 0.42, 0.1), frames = 99L)
+            Runtime.updateAudioMeterState(request, meter)
+            assertEquals(meter, Runtime.audioMeter.value)
+            assertTrue("High-frequency meter updates must not mutate AppSnapshot", Runtime.state.value === snapshotBefore)
+
+            // Switching away from the Microphone tab must suppress meter updates
+            Runtime.setAudioMeterTabVisible(false)
+            assertFalse(Runtime.isAudioUiVisible())
+            Runtime.updateAudioMeterState(request, AudioMeterState(level = 0.99, waveform = listOf(0.99), frames = 200L))
+            assertEquals("Meter must not update while mic tab is hidden", 99L, Runtime.audioMeter.value.frames)
+        } finally {
+            Runtime.setAudioMeterTabVisible(true)
+            Runtime.setAudioUiVisible(false)
+            Runtime.resetAudioMeter()
+            Runtime.audioRequest = null
+        }
+    }
+
+    @Test
+    fun wifiCryptoHexAndLogRedactorFastPathsPreserveExactSemantics() {
+        val raw = ByteArray(256) { it.toByte() }
+        val encoded = WifiCrypto.hex(raw)
+        assertEquals(512, encoded.length)
+        assertTrue(raw.contentEquals(WifiCrypto.bytes(encoded)))
+
+        val plain = "normal message without secrets or addresses 12345 deadbeef"
+        assertEquals(plain, LogRedactor.redact(plain))
+        assertEquals("addr [IP]", LogRedactor.redact("addr 2001:db8::1"))
+        assertEquals("addr [IP]", LogRedactor.redact("addr 10.0.1.5"))
     }
 }
 

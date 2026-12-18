@@ -49,7 +49,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zjx.usblinkmic.contracts.*
+import com.zjx.usblinkmic.platform.Runtime
 import com.zjx.usblinkmic.support.LogRedactor
 import com.zjx.usblinkmic.support.SettingsValidator
 import java.text.DateFormat
@@ -87,21 +90,46 @@ import java.util.Date
 import kotlin.math.abs
 import kotlin.math.log10
 
+private val BUSY_TASK_PHASES = setOf(
+    TaskPhase.CHECKING,
+    TaskPhase.PREPARING,
+    TaskPhase.WAITING_USER,
+    TaskPhase.CONNECTING,
+    TaskPhase.STOPPING,
+)
+private val NETWORK_LOG_MODULES = setOf("phoneInternet", "macInternet", "vpn", "ncm")
+private val NON_SYSTEM_LOG_MODULES = setOf("audio", "microphone", "phoneInternet", "macInternet", "vpn", "ncm")
+
 /** Renders the current companion-app snapshot and reports user intent to its owner. */
 @Composable
-fun LinkMicScreen(snapshot: AppSnapshot, onAction: (UserAction) -> Unit) {
+fun LinkMicScreen(
+    snapshot: AppSnapshot,
+    onAction: (UserAction) -> Unit,
+    meterState: State<AudioMeterState>? = null,
+) {
     val dark = isSystemInDarkTheme()
     val palette = ZenPalette.of(dark)
 
     var section by remember { mutableStateOf(ScreenSection.MIC) }
     var showLogs by remember { mutableStateOf(false) }
     var baselineSettings by remember { mutableStateOf(snapshot.settings) }
+    val baselineDraft = remember(baselineSettings) { SettingsDraft.from(baselineSettings) }
     var draft by remember { mutableStateOf(SettingsDraft.from(snapshot.settings)) }
     var awaitingSaveCompletion by remember { mutableStateOf(false) }
 
+    if (meterState != null) {
+        val isMicTab = section == ScreenSection.MIC
+        DisposableEffect(isMicTab) {
+            Runtime.setAudioMeterTabVisible(isMicTab)
+            onDispose {
+                if (isMicTab) Runtime.setAudioMeterTabVisible(false)
+            }
+        }
+    }
+
     LaunchedEffect(snapshot.settingsSavedRevision) {
         if (snapshot.settingsSavedRevision > 0L) {
-            if (awaitingSaveCompletion || draft == SettingsDraft.from(baselineSettings)) {
+            if (awaitingSaveCompletion || draft == baselineDraft) {
                 baselineSettings = snapshot.settings
                 draft = SettingsDraft.from(snapshot.settings)
                 awaitingSaveCompletion = false
@@ -116,33 +144,17 @@ fun LinkMicScreen(snapshot: AppSnapshot, onAction: (UserAction) -> Unit) {
     }
 
     LaunchedEffect(snapshot.settings) {
-        val draftWasClean = draft == SettingsDraft.from(baselineSettings)
+        val draftWasClean = draft == baselineDraft
         baselineSettings = snapshot.settings
         if (draftWasClean && !awaitingSaveCompletion && !snapshot.isSavingSettings && snapshot.settingsError == null) {
             draft = SettingsDraft.from(snapshot.settings)
         }
     }
 
-    val settingsDirty = draft != SettingsDraft.from(baselineSettings)
+    val settingsDirty = draft != baselineDraft
 
     MaterialTheme(
-        colorScheme = if (dark) {
-            darkColorScheme(
-                primary = palette.blue,
-                background = palette.window,
-                surface = palette.card,
-                onSurface = palette.textPrimary,
-                error = palette.red,
-            )
-        } else {
-            lightColorScheme(
-                primary = palette.blue,
-                background = palette.window,
-                surface = palette.card,
-                onSurface = palette.textPrimary,
-                error = palette.red,
-            )
-        },
+        colorScheme = if (dark) DarkZenColorScheme else LightZenColorScheme,
     ) {
         Scaffold(
             containerColor = palette.window,
@@ -161,6 +173,7 @@ fun LinkMicScreen(snapshot: AppSnapshot, onAction: (UserAction) -> Unit) {
                 when (section) {
                     ScreenSection.MIC -> MicrophonePage(
                         snapshot = snapshot,
+                        meterState = meterState,
                         settingsDirty = settingsDirty,
                         palette = palette,
                         onAction = onAction,
@@ -216,6 +229,7 @@ fun LinkMicScreen(snapshot: AppSnapshot, onAction: (UserAction) -> Unit) {
 @Composable
 private fun MicrophonePage(
     snapshot: AppSnapshot,
+    meterState: State<AudioMeterState>?,
     settingsDirty: Boolean,
     palette: ZenPalette,
     onAction: (UserAction) -> Unit,
@@ -223,13 +237,7 @@ private fun MicrophonePage(
 ) {
     val status = snapshot.microphone
     val running = status.phase == TaskPhase.RUNNING
-    val busy = status.phase in setOf(
-        TaskPhase.CHECKING,
-        TaskPhase.PREPARING,
-        TaskPhase.WAITING_USER,
-        TaskPhase.CONNECTING,
-        TaskPhase.STOPPING,
-    )
+    val busy = status.phase in BUSY_TASK_PHASES
     val hasTrustedMac = snapshot.settings.wifiAutoConnect && snapshot.wifiAuto.trusted.isNotEmpty()
     val canStart = !settingsDirty && (if (snapshot.settings.wifiAutoConnect) hasTrustedMac else snapshot.settings.wifiHost.isNotBlank())
     val effectiveAudio = snapshot.effectiveAudio ?: snapshot.settings.audio
@@ -399,29 +407,14 @@ private fun MicrophonePage(
             Spacer(Modifier.height(18.dp))
 
             if (running) {
-                ZenWaveform(
-                    samples = snapshot.waveform,
-                    level = snapshot.level,
+                LiveAudioMeterSection(
+                    meterState = meterState,
+                    fallbackWaveform = snapshot.waveform,
+                    fallbackLevel = snapshot.level,
+                    fallbackFrames = snapshot.frames,
+                    source = effectiveAudio.source,
                     palette = palette,
                 )
-                Spacer(Modifier.height(12.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = if (snapshot.frames == 0L) {
-                            "等待音频首帧"
-                        } else {
-                            "已推送 ${NumberFormat.getIntegerInstance().format(snapshot.frames)} 帧"
-                        },
-                        fontSize = 12.sp,
-                        color = palette.textSecondary,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = "音频源 ${recordingSourceLabel(effectiveAudio.source)}",
-                        fontSize = 12.sp,
-                        color = palette.textSecondary,
-                    )
-                }
             } else {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -1100,7 +1093,12 @@ private fun LogsPage(
     onExport: () -> Unit = {},
 ) {
     var filter by remember { mutableStateOf(LogFilter.ALL) }
-    val filtered = logs.asReversed().filter { filter.matches(it.module) }
+    val filterCounts = remember(logs) {
+        LogFilter.entries.associateWith { item -> logs.count { item.matches(it.module) } }
+    }
+    val filtered = remember(logs, filter) {
+        logs.asReversed().filter { filter.matches(it.module) }
+    }
 
     Column(
         modifier = Modifier
@@ -1152,7 +1150,7 @@ private fun LogsPage(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             LogFilter.entries.forEach { item ->
-                val count = logs.count { item.matches(it.module) }
+                val count = filterCounts[item] ?: 0
                 ZenPillToggle(
                     palette = palette,
                     title = "${item.label} ($count)",
@@ -1200,11 +1198,14 @@ private fun LogsPage(
 
 @Composable
 private fun LogRow(palette: ZenPalette, entry: LogEntry) {
+    val moduleText = remember(entry.module) { LogRedactor.redact(entry.module).uppercase() }
+    val messageText = remember(entry.message) { LogRedactor.redact(entry.message) }
+    val stageText = remember(entry.stage) { if (entry.stage.isNotBlank()) LogRedactor.redact(entry.stage) else "" }
+    val timestampText = remember(entry.timestamp) { formatTimestamp(entry.timestamp) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            val module = LogRedactor.redact(entry.module)
             Text(
-                text = module.uppercase(),
+                text = moduleText,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 color = palette.blue,
@@ -1214,20 +1215,20 @@ private fun LogRow(palette: ZenPalette, entry: LogEntry) {
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                text = formatTimestamp(entry.timestamp),
+                text = timestampText,
                 fontSize = 11.sp,
                 color = palette.textTertiary,
             )
         }
         Text(
-            text = LogRedactor.redact(entry.message),
+            text = messageText,
             fontSize = 12.5.sp,
             color = palette.textPrimary,
             lineHeight = 18.sp,
         )
-        if (entry.stage.isNotBlank()) {
+        if (stageText.isNotEmpty()) {
             Text(
-                text = LogRedactor.redact(entry.stage),
+                text = stageText,
                 fontSize = 11.sp,
                 color = palette.textSecondary,
             )
@@ -1244,8 +1245,8 @@ private enum class LogFilter(val label: String) {
     fun matches(module: String): Boolean = when (this) {
         ALL -> true
         AUDIO -> module == "audio" || module == "microphone"
-        NETWORK -> module in setOf("phoneInternet", "macInternet", "vpn", "ncm")
-        SYSTEM -> module !in setOf("audio", "microphone", "phoneInternet", "macInternet", "vpn", "ncm")
+        NETWORK -> module in NETWORK_LOG_MODULES
+        SYSTEM -> module !in NON_SYSTEM_LOG_MODULES
     }
 }
 
@@ -1566,6 +1567,46 @@ private fun ZenSecondaryButton(
 }
 
 @Composable
+private fun LiveAudioMeterSection(
+    meterState: State<AudioMeterState>?,
+    fallbackWaveform: List<Double>,
+    fallbackLevel: Double,
+    fallbackFrames: Long,
+    source: RecordingSource,
+    palette: ZenPalette,
+) {
+    val live = meterState?.value
+    val samples = if (live != null && (live.frames > 0L || live.waveform.isNotEmpty())) live.waveform else fallbackWaveform
+    val level = if (live != null && (live.frames > 0L || live.level > 0.0)) live.level else fallbackLevel
+    val frames = if (live != null && live.frames > 0L) live.frames else fallbackFrames
+    val numberFormat = remember { NumberFormat.getIntegerInstance() }
+
+    ZenWaveform(
+        samples = samples,
+        level = level,
+        palette = palette,
+    )
+    Spacer(Modifier.height(12.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = if (frames == 0L) {
+                "等待音频首帧"
+            } else {
+                "已推送 ${numberFormat.format(frames)} 帧"
+            },
+            fontSize = 12.sp,
+            color = palette.textSecondary,
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            text = "音频源 ${recordingSourceLabel(source)}",
+            fontSize = 12.sp,
+            color = palette.textSecondary,
+        )
+    }
+}
+
+@Composable
 private fun ZenWaveform(
     samples: List<Double>,
     level: Double,
@@ -1619,6 +1660,8 @@ private fun ZenWaveform(
 
 @Composable
 private fun LineArtMicIcon(color: Color, size: androidx.compose.ui.unit.Dp) {
+    val cradle = remember { Path() }
+    val stand = remember { Path() }
     Canvas(Modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height
@@ -1630,17 +1673,15 @@ private fun LineArtMicIcon(color: Color, size: androidx.compose.ui.unit.Dp) {
             cornerRadius = CornerRadius(w * 0.19f, h * 0.19f),
             style = stroke,
         )
-        val cradle = Path().apply {
-            moveTo(w * 0.20f, h * 0.40f)
-            cubicTo(w * 0.20f, h * 0.84f, w * 0.80f, h * 0.84f, w * 0.80f, h * 0.40f)
-        }
+        cradle.reset()
+        cradle.moveTo(w * 0.20f, h * 0.40f)
+        cradle.cubicTo(w * 0.20f, h * 0.84f, w * 0.80f, h * 0.84f, w * 0.80f, h * 0.40f)
         drawPath(cradle, color = color, style = stroke)
-        val stand = Path().apply {
-            moveTo(w * 0.50f, h * 0.80f)
-            lineTo(w * 0.50f, h * 0.92f)
-            moveTo(w * 0.30f, h * 0.92f)
-            lineTo(w * 0.70f, h * 0.92f)
-        }
+        stand.reset()
+        stand.moveTo(w * 0.50f, h * 0.80f)
+        stand.lineTo(w * 0.50f, h * 0.92f)
+        stand.moveTo(w * 0.30f, h * 0.92f)
+        stand.lineTo(w * 0.70f, h * 0.92f)
         drawPath(stand, color = color, style = stroke)
     }
 }
@@ -1663,41 +1704,57 @@ private data class ZenPalette(
     val orange: Color,
 ) {
     companion object {
-        fun of(dark: Boolean): ZenPalette = if (dark) {
-            ZenPalette(
-                isDark = true,
-                window = Color(0xFF0D1117),
-                card = Color(0xFF181E2B),
-                well = Color(0xFF0B111A),
-                border = Color(0xFF21283B),
-                divider = Color.White.copy(alpha = 0.08f),
-                textPrimary = Color.White,
-                textSecondary = Color(0xFF8B949E),
-                textTertiary = Color(0xFF6E7681),
-                blue = Color(0xFF388BFD),
-                green = Color(0xFF3FB950),
-                red = Color(0xFFF43F5E),
-                orange = Color(0xFFF59E0B),
-            )
-        } else {
-            ZenPalette(
-                isDark = false,
-                window = Color(0xFFF7F8FA),
-                card = Color.White,
-                well = Color(0xFFF4F7FC),
-                border = Color(0xFFE2E8F0),
-                divider = Color(0xFFE2E8F0),
-                textPrimary = Color(0xFF1D1D1F),
-                textSecondary = Color(0xFF6E6E73),
-                textTertiary = Color(0xFFA1A1A6),
-                blue = Color(0xFF0071E3),
-                green = Color(0xFF10B981),
-                red = Color(0xFFE11D48),
-                orange = Color(0xFFD97706),
-            )
-        }
+        private val Dark = ZenPalette(
+            isDark = true,
+            window = Color(0xFF0D1117),
+            card = Color(0xFF181E2B),
+            well = Color(0xFF0B111A),
+            border = Color(0xFF21283B),
+            divider = Color.White.copy(alpha = 0.08f),
+            textPrimary = Color.White,
+            textSecondary = Color(0xFF8B949E),
+            textTertiary = Color(0xFF6E7681),
+            blue = Color(0xFF388BFD),
+            green = Color(0xFF3FB950),
+            red = Color(0xFFF43F5E),
+            orange = Color(0xFFF59E0B),
+        )
+
+        private val Light = ZenPalette(
+            isDark = false,
+            window = Color(0xFFF7F8FA),
+            card = Color.White,
+            well = Color(0xFFF4F7FC),
+            border = Color(0xFFE2E8F0),
+            divider = Color(0xFFE2E8F0),
+            textPrimary = Color(0xFF1D1D1F),
+            textSecondary = Color(0xFF6E6E73),
+            textTertiary = Color(0xFFA1A1A6),
+            blue = Color(0xFF0071E3),
+            green = Color(0xFF10B981),
+            red = Color(0xFFE11D48),
+            orange = Color(0xFFD97706),
+        )
+
+        fun of(dark: Boolean): ZenPalette = if (dark) Dark else Light
     }
 }
+
+private val DarkZenColorScheme = darkColorScheme(
+    primary = ZenPalette.of(true).blue,
+    background = ZenPalette.of(true).window,
+    surface = ZenPalette.of(true).card,
+    onSurface = ZenPalette.of(true).textPrimary,
+    error = ZenPalette.of(true).red,
+)
+
+private val LightZenColorScheme = lightColorScheme(
+    primary = ZenPalette.of(false).blue,
+    background = ZenPalette.of(false).window,
+    surface = ZenPalette.of(false).card,
+    onSurface = ZenPalette.of(false).textPrimary,
+    error = ZenPalette.of(false).red,
+)
 
 // MARK: - Presentation helpers
 
@@ -1747,8 +1804,12 @@ private fun recordingSourceLabel(source: RecordingSource): String = when (source
     RecordingSource.VOICE_RECOGNITION -> "语音识别"
 }
 
+private val LOG_TIMESTAMP_FORMAT: ThreadLocal<DateFormat> = ThreadLocal.withInitial {
+    DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM)
+}
+
 private fun formatTimestamp(timestamp: Long): String =
-    DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM).format(Date(timestamp))
+    LOG_TIMESTAMP_FORMAT.get()!!.format(Date(timestamp))
 
 private data class SettingsDraft(
     val sampleRate: String,

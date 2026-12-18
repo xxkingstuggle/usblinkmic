@@ -521,6 +521,7 @@ class MicrophoneService : Service() {
                 "AudioRecord 采音已启动 mode=${r.mode} rate=${p.sampleRate} ch=${p.channels}",
                 session = r.session
             )
+            Runtime.resetAudioMeter()
             Runtime.updateAudio(r) {
                 it.copy(
                     microphone = ModuleStatus(TaskPhase.RUNNING, "正在采音", "系统静音状态通过 Android 录音状态回报"),
@@ -628,9 +629,7 @@ class MicrophoneService : Service() {
                     val level = sqrt(energy / n)
                     val waveform = ArrayList<Double>(trendCount)
                     for (i in 0 until trendCount) waveform.add(trend[i])
-                    Runtime.updateAudioMeter(r) {
-                        it.copy(level = level, waveform = waveform, frames = totalFrames)
-                    }
+                    Runtime.updateAudioMeterState(r, AudioMeterState(level = level, waveform = waveform, frames = totalFrames))
                     lastUiUpdateMs = nowMs
                 }
             }
@@ -690,6 +689,7 @@ class MicrophoneService : Service() {
                 Runtime.log("audio", "serviceDestroyed", "服务结束时本次会话未收到明确停止")
             }
             stopCapture(currentRequest)
+            Runtime.resetAudioMeter()
             Runtime.onMicrophoneServiceStopped(currentRequest.session, currentRequest.error)
             if (Runtime.audioRequest === currentRequest) {
                 Runtime.audioRequest = null
