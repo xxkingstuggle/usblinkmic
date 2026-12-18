@@ -2,6 +2,24 @@
 
 统一检查入口为 `bash scripts/validate.sh`。构建环境见[开发指南](development.md)，完整场景见[验收矩阵](acceptance.md)。
 
+## macOS 高 CPU 占用与顶部菜单栏 WindowServer 负载修复与实测（2026-12-18）
+
+- **根因定位（静态分析 + 线上 `sample` 采样）**：
+  - 修复前运行中进程 `/Applications/USB LinkMic.app`（`4.0.18-doze-fix.2`，PID 13860，USB 音频实时传输态）持续占用 **25.8%–31.5% CPU**（`0.32s CPU/s`），3 秒 `sample` 显示主线程 **93% 样本处于忙碌状态**：
+    1. `MicrophoneWorkspaceView` 中 `ViewThatFits(in: .horizontal)` 在水平/竖直两个分支重复挂载含 `NSViewRepresentable`（`ConnectionSegments` ×2、`ConnectionOutputMenu` ×1）的 `transportAndOutputCard`，每次视图/约束更新都会经 `ScrollViewUtilities.sizeThatFits` → `SizeFittingLayoutComputer` 在布局阶段反复调用 `ConnectionSegments.makeNSView` / `ConnectionOutputMenu.makeNSView` 与 `intrinsicContentSize`（3 秒内占主线程 835/1404 样本）。
+    2. `MenuBarLabelView` 在顶部菜单栏实时显示每秒变动的 `dB` 文本，且 `SessionController` 在 `onBatch` 和 `tick()` 中每秒多次回写 `@Published var snapshot.level/.waveform/.receivedFrames`；叠加 `USBLinkMicApp` 在 `App.body` 根层级 `@StateObject` 订阅整个 `SessionController`，导致每次遥测/日志更新都触发 `AppGraph.graphDidChange()`、`AppKitWindowController.updateRootHost` 与 `MenuBarExtraController.updateButton` → `NSStatusItem _updateReplicants` → `CALayer renderInContext:`，持续推高 `WindowServer` 负载。
+    3. `AudioDelivery` 在无可见消费者（主窗口隐藏/被遮挡）时仍以 10Hz 计算 RMS/波形并派发 `Task { @MainActor }`；`TelemetryVisibilityObserver` 位于 `ObservedWaveformWell` 内部导致 10Hz 重复触发 `updateNSView`；`refresh()` 离线时每 3 秒重复执行 `ifconfig` 探测并无条件赋值 `snapshot.lanCandidates`。
+- **修复内容（分支 `fix/cpu-and-menubar-perf`）**：
+  - `MicrophoneWorkspaceView` 以单通道自定义 `AdaptiveCardPairLayout: Layout` 替代 `ViewThatFits`，彻底消除布局阶段重复构建 `NSViewRepresentable`；为 `ConnectionSegments` / `ConnectionOutputMenu` 增加状态幂等保护与 `intrinsicContentSize.height` 缓存；将实时帧数副标题下沉为独立叶视图 `ObservedMicrophoneSubtitle`。
+  - `Contracts/Models.swift`、`MenuBarConsoleView` 与 `App/main.swift` 移除顶部菜单栏实时 dB 刷新（运行中仅展示静态图标，静音时展示静态 `静音`），引入 `MenuBarBadgeState` / `MenuBarBadgeStore` 并在 `USBLinkMicApp` 拆分 `MainWindowHostView` / `MenuBarPopoverHostView` / `MenuBarLabelHostView`，解除 `App` 根场景对 `SessionController` 的全局订阅。
+  - `AudioTelemetry` 新增原子可见标志 `hasActiveConsumersAtomic` 与静默帧计数更新 `updateBackgroundFrames(_:)`；`AudioDelivery` 仅在首帧或存在可见 UI 消费者时按 8Hz 测量并派发主线程（同时在 Wi-Fi 重连时重置首帧标记）；移除 `onBatch` 与 `tick()` 对 `snapshot.level/.waveform/.receivedFrames` 的周期回写；将 `TelemetryVisibilityObserver` 上移至 `LiveWaveformWell` 并为 `ZenWaveformWell` dB 标签固定最小宽度与状态去重；为离线 `lanCandidates` 探测加入 30 秒节流与变更比较，为 `wifiTicker` 增加 `WifiControlService.needsTick` 空闲短路。
+- **门禁与自动化**：`shasum -a 256 -c docs/requirements.sha256`、`python3 scripts/secret-scan.py`、`swift test` 全量 **124/124 通过**（`CoreTests` 71、`SupportTests` 45、`UITests` 8，含新增菜单栏徽标静默测试、原子可见性门禁测试与 `MenuBarLabelView` 渲染断言）；`swift build -c release` 通过。
+- **本地替换安装与实测（macOS 27.2.1 / 已连接 USB Android 手机，真实 USB 麦克风实时音频流）**：
+  - 优雅退出原进程并确认 `owned-sessions.json` 清空为 `[]`，替换 `/Applications/USB LinkMic.app/Contents/MacOS/USBLinkMic`（标记 `4.0.18-perf-fix.1` / `40183`）并完成 `codesign --verify --deep --strict`。
+  - **主窗口前台可见 + 真实 USB 麦克风实时传输**：CPU 降至 **4.1%–7.4%**，3 秒 `sample` 显示主线程 **90.3% 空闲**（1593/1765 样本处于 `mach_msg2_trap`），`ViewThatFits`、`ConnectionSegments.makeNSView`、`AppGraph.graphDidChange`、`MenuBarExtraController.updateButton`、`NSStatusItem _updateReplicants` 采样均为 **0**。
+  - **主窗口隐藏（`⌘H`）+ 真实 USB 麦克风实时传输**：连续 6 秒实测 CPU 为 **0.4%–0.8%**（均值 ~0.6%，6 秒累计仅耗 `0.08s` CPU），远低于 `<= 10%` 目标；音频链路 `overflowFrames=0`、`backlogDropFrames=0`、`batchWorkMaxMs=0`。
+- **未实测项**：本轮未修改 Android 代码与跨平台协议，未重跑 USB NCM 双向供网、Wi-Fi 音频流、多机切换及完整 `T01`–`T24` 验收矩阵；仅提交本地分支并替换本机安装，未推送远端或发布 Release。
+
 ## 锁屏深度 Doze 控制通道修复与真机验证（2026-12-01）
 
 - **根因与修复**：手机锁屏进入深度 Doze 或应用退后台冻结（`cgroup.freeze=1`、`blocked=DOZE|APP_BACKGROUND`）时，Android 内核 eBPF 防火墙会丢弃发往应用 UID 的 `127.0.0.1:48125` 回环 TCP SYN，令单线程 `adbd` 同步阻塞在 `SYN-SENT` 上并拖死整条 ADB 传输通道。本轮修复包含：
