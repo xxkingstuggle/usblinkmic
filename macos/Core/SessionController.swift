@@ -3,6 +3,7 @@ import Combine
 import AppKit
 import CryptoKit
 import Darwin
+import Synchronization
 import Contracts
 import Support
 
@@ -38,28 +39,41 @@ private struct AudioDeliveryUpdate: Sendable {
 /// PCM is produced only on the receiver's serial queue. The lock protects a
 /// single UI mailbox; a busy main actor can never hold up audio or collect tasks.
 private final class AudioDelivery: @unchecked Sendable {
+ private static let meterInterval: TimeInterval = 0.125
  private let input: AudioOutputInput
+ private let shouldMeasure: @Sendable () -> Bool
  private var packets: UInt64 = 0
  private var lastMeterAt: TimeInterval = 0
+ private let firstFrameDispatched = Atomic<Bool>(false)
  private var failed = false
  private let mailboxLock = NSLock()
  private var latestUpdate: AudioDeliveryUpdate?
  private var updateScheduled = false
  private var latestProgress: (packets: UInt64, receivedAt: TimeInterval)?
 
- init(input: AudioOutputInput) { self.input = input }
+ init(input: AudioOutputInput, shouldMeasure: @escaping @Sendable () -> Bool = { true }) {
+  self.input = input
+  self.shouldMeasure = shouldMeasure
+ }
+
+ func resetFirstFrameNotification() {
+  firstFrameDispatched.store(false, ordering: .releasing)
+ }
 
  /// Returns true only when the caller needs to schedule a UI mailbox drain.
  func consume(_ frames: [Data]) throws -> Bool {
   guard !failed else { return false }
   let now = ProcessInfo.processInfo.systemUptime
-  let measure = now - lastMeterAt >= 0.1
+  let needsFirstFrame = !firstFrameDispatched.load(ordering: .acquiring)
+  let wantsMeter = shouldMeasure()
+  let measure = needsFirstFrame || (wantsMeter && now - lastMeterAt >= Self.meterInterval)
   var meter: (level: Double, trend: [Double])?
   do {
    for (index, data) in frames.enumerated() {
-    let value = try input.consume(data, measure: measure && index == frames.count - 1)
+    let measureFrame = measure && index == frames.count - 1
+    let value = try input.consume(data, measure: measureFrame)
     packets &+= 1
-    if measure && index == frames.count - 1 { meter = value }
+    if measureFrame { meter = value }
    }
   } catch {
    failed = true
@@ -69,6 +83,7 @@ private final class AudioDelivery: @unchecked Sendable {
   latestProgress = (packets, now)
   mailboxLock.unlock()
   guard let meter else { return false }
+  firstFrameDispatched.store(true, ordering: .releasing)
   lastMeterAt = now
   let update = AudioDeliveryUpdate(packets: packets, receivedAt: now, level: meter.level, waveform: meter.trend)
   mailboxLock.lock()
@@ -96,8 +111,11 @@ private final class AudioDelivery: @unchecked Sendable {
 }
 
 @MainActor public final class SessionController: ObservableObject, AppControlling {
- @Published public private(set) var snapshot=AppSnapshot()
+ @Published public private(set) var snapshot=AppSnapshot() {
+  didSet { menuBarBadge.update(from: snapshot) }
+ }
  public let telemetry=AudioTelemetry()
+ public let menuBarBadge=MenuBarBadgeStore()
  public let bootID=String(UUID().uuidString.replacingOccurrences(of:"-",with:"").prefix(8)).lowercased()
  private let store:SettingsStore
  private let root:URL
@@ -141,7 +159,6 @@ private final class AudioDelivery: @unchecked Sendable {
  private var audioMetricsAt: TimeInterval = 0
  private var audioPollAt: TimeInterval = 0
  private var audioPacketCount: UInt64 = 0
- private var lastSnapshotTelemetryAt: TimeInterval = 0
  private var lastRenderCallbacks=0
  private var renderProgressAt:TimeInterval=0
  private var outputRestartCount=0
@@ -155,6 +172,7 @@ private final class AudioDelivery: @unchecked Sendable {
  private var lastGainLogAt: TimeInterval = 0
  private var lastRefreshErrorText = ""
  private var lastRefreshErrorAt: TimeInterval = 0
+ private var lastLanProbeAt: TimeInterval = -.infinity
  private var isRefreshingDevices = false
  private var adbServerWarm = false
  private var wiredChargingDevices: [USBCharging.Target] = []
@@ -207,6 +225,7 @@ private final class AudioDelivery: @unchecked Sendable {
   snapshot.outputs=initialOutputs
   lastDefaultOutputUID=AudioOutput.defaultOutputUID(forceRefresh:true)
   if let data=try? Data(contentsOf:onboardingURL),let flags=try? JSONDecoder().decode([String:Bool].self,from:data){snapshot.wizardSkipped=flags["skipped"] ?? false;snapshot.soundTestCompleted=flags["soundTest"] ?? false}
+  menuBarBadge.update(from: snapshot)
  }
  public func boot() {
   guard !booted,!quitting else{return};booted=true
@@ -580,13 +599,18 @@ private final class AudioDelivery: @unchecked Sendable {
   if manual || AudioOutput.devicesProvider != nil {
    _ = currentOutputs(forceRefresh:true)
   }
-  if manual || snapshot.lanCandidates.isEmpty {
+  let lanProbeNow = ProcessInfo.processInfo.systemUptime
+  if manual || (snapshot.lanCandidates.isEmpty && lanProbeNow - lastLanProbeAt >= 30) {
+   lastLanProbeAt = lanProbeNow
    let lan = await NetworkProbe.probeWifiTargetHost(
     configuredHost: snapshot.settings.wifiHost,
     listenAddress: snapshot.settings.listenAddress,
     additionalExcludedInterfaces: ncmInterface.map { [$0] } ?? []
    )
-   snapshot.lanCandidates = lan.candidates.map(\.address)
+   let candidates = lan.candidates.map(\.address)
+   if candidates != snapshot.lanCandidates {
+    snapshot.lanCandidates = candidates
+   }
   }
   guard !isRefreshingDevices else { return }
   isRefreshingDevices = true
@@ -884,7 +908,7 @@ private final class AudioDelivery: @unchecked Sendable {
   let sessionToken=grant?.token ?? ((module == .microphone && settings.transport == .wifi) ? settings.pairingCode : token)
   let serial=grant != nil ? "" : (verifySelection ? (expectedSerial ?? "") : (snapshot.selectedDeviceID ?? ""))
   if module == .microphone {
-   audioWatchdog.begin(id);snapshot.receivedFrames=0;snapshot.effectiveAudio=nil;audioPacketCount=0;lastSnapshotTelemetryAt=0;phoneSilenced=nil;phoneAudioDiagnostics="unknown";audioControlFailures=0;audioMetricsAt=ProcessInfo.processInfo.systemUptime;audioPollAt=0;lastRenderCallbacks=0;renderProgressAt=ProcessInfo.processInfo.systemUptime;outputRestartCount=0;audioAnomalyAt=0;lastDroppedFrames=0;lastBacklogFrames=0
+   audioWatchdog.begin(id);snapshot.receivedFrames=0;snapshot.effectiveAudio=nil;audioPacketCount=0;phoneSilenced=nil;phoneAudioDiagnostics="unknown";audioControlFailures=0;audioMetricsAt=ProcessInfo.processInfo.systemUptime;audioPollAt=0;lastRenderCallbacks=0;renderProgressAt=ProcessInfo.processInfo.systemUptime;outputRestartCount=0;audioAnomalyAt=0;lastDroppedFrames=0;lastBacklogFrames=0
    snapshot.level=0;snapshot.waveform=[];snapshot.audioState = .disconnected;telemetry.reset()
   }
   owned[module]=OwnedSession(id:id,serial:serial,token:sessionToken,module:module.rawValue)
@@ -1087,7 +1111,8 @@ private final class AudioDelivery: @unchecked Sendable {
   try output.start(settings);snapshot.effectiveAudio=settings.audio
   log("audio","outputStarted","purpose=\(settings.purpose.rawValue), output=\(settings.outputUID), session=\(id), rate=\(settings.audio.sampleRate), channels=\(settings.audio.channels), format=\(settings.audio.format.rawValue), source=\(settings.audio.source.rawValue), transport=\(settings.transport.rawValue)")
   let input = try output.makeInput()
-  let delivery = AudioDelivery(input: input)
+  let telemetryRef = telemetry
+  let delivery = AudioDelivery(input: input, shouldMeasure: { telemetryRef.hasActiveConsumersAtomic })
   audioDelivery = (id, delivery)
   let sessionToken = owned[.microphone]?.token ?? settings.pairingCode
   try receiver.start(settings:settings,session:(settings.transport == .usb || isAutoWifi) ? id:"wifi",expectedToken:sessionToken,onHandshake:{[weak self, input] clientAudio in
@@ -1109,10 +1134,7 @@ private final class AudioDelivery: @unchecked Sendable {
       self.audioPacketCount = update.packets
       self.audioWatchdog.frame(id,now:update.receivedAt)
       self.telemetry.update(level: update.level, waveform: update.waveform, receivedFrames: update.packets)
-      if isFirstBatch || update.receivedAt - self.lastSnapshotTelemetryAt >= 1.0 {
-       self.lastSnapshotTelemetryAt = update.receivedAt
-       self.snapshot.level = update.level
-       self.snapshot.waveform = update.waveform
+      if isFirstBatch {
        self.snapshot.receivedFrames = update.packets
       }
       if self.snapshot.audioState != .streaming {
@@ -1199,7 +1221,7 @@ private final class AudioDelivery: @unchecked Sendable {
      microphoneIntent != nil, !quitting {
    audioWatchdog.begin(id)
    audioPacketCount = 0
-   lastSnapshotTelemetryAt = 0
+   audioDelivery?.delivery.resetFirstFrameNotification()
    snapshot.receivedFrames = 0
    snapshot.level = 0
    snapshot.waveform = []
@@ -1547,12 +1569,7 @@ private final class AudioDelivery: @unchecked Sendable {
    if let current=audioDelivery,current.id==id,let progress=current.delivery.progress() {
     audioPacketCount=progress.packets
     audioWatchdog.frame(id,now:progress.receivedAt)
-   }
-   if telemetry.receivedFrames != snapshot.receivedFrames || telemetry.level != snapshot.level {
-    lastSnapshotTelemetryAt=now
-    snapshot.level=telemetry.level
-    snapshot.waveform=telemetry.waveform
-    snapshot.receivedFrames=telemetry.receivedFrames
+    telemetry.updateBackgroundFrames(progress.packets)
    }
    switch audioWatchdog.failure(id,now:now) {
    case .interrupted:await failAudio(id,"INPUT_INTERRUPTED: 超过3秒没有有效帧")
@@ -1905,7 +1922,7 @@ private final class AudioDelivery: @unchecked Sendable {
     autoGrant=nil
     wifiService?.sessionEndedByHost(sessionID:session.id,reason:reason)
    }
-   audioPacketCount=0;lastSnapshotTelemetryAt=0;lastRenderCallbacks=0;outputRestartCount=0;renderProgressAt=ProcessInfo.processInfo.systemUptime
+   audioPacketCount=0;lastRenderCallbacks=0;outputRestartCount=0;renderProgressAt=ProcessInfo.processInfo.systemUptime
    snapshot.level=0;snapshot.waveform=[];telemetry.reset();snapshot.audioState = .disconnected;audioWatchdog.stop(session.id);snapshot.receivedFrames=0;snapshot.effectiveAudio=nil
   }
   if module == .phoneInternet {
@@ -2182,7 +2199,8 @@ extension SessionController: WifiSessionHost {
    while !Task.isCancelled {
     try? await Task.sleep(nanoseconds:1_000_000_000)
     guard let self,!Task.isCancelled else{return}
-    await self.wifiService?.tick()
+    guard let service=self.wifiService,service.needsTick else{continue}
+    await service.tick()
     self.refreshWifiSnapshot()
    }
   }

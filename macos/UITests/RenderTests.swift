@@ -41,6 +41,12 @@ final class RenderTests: XCTestCase {
         menuView.frame = NSRect(x: 0, y: 0, width: 340, height: 340)
         menuView.layoutSubtreeIfNeeded()
         try write(menuView, to: root.appendingPathComponent("menubar-336-dark.png"))
+
+        let labelView = NSHostingView(rootView: MenuBarLabelView(snapshot: snapshot))
+        labelView.appearance = NSAppearance(named: .darkAqua)
+        labelView.frame = NSRect(x: 0, y: 0, width: 64, height: 24)
+        labelView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(MenuBarBadgeState.from(snapshot), MenuBarBadgeState(iconName: "mic.fill", title: nil))
     }
 
     /// Renders every workspace in light and dark so layout regressions are visible,

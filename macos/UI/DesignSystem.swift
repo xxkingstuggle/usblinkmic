@@ -524,6 +524,7 @@ public struct ZenWaveformWell: View {
                     Text(dbText)
                         .fontWeight(.semibold)
                         .monospacedDigit()
+                        .frame(minWidth: 64, alignment: .trailing)
                 }
                 .font(.caption)
             }
@@ -685,6 +686,7 @@ public struct LiveWaveformWell: View {
     public let fallbackLevel: Double
     public let barCount: Int
     public let showDbPill: Bool
+    @State private var consumerID = UUID()
 
     public init(
         telemetry: AudioTelemetry?,
@@ -709,6 +711,13 @@ public struct LiveWaveformWell: View {
                 barCount: barCount,
                 showDbPill: showDbPill
             )
+            .background(TelemetryVisibilityObserver(telemetry: telemetry, consumerID: consumerID))
+            .onAppear {
+                telemetry.registerConsumer(consumerID)
+            }
+            .onDisappear {
+                telemetry.unregisterConsumer(consumerID)
+            }
         } else {
             ZenWaveformWell(
                 samples: fallbackSamples,
@@ -747,6 +756,8 @@ public struct TelemetryVisibilityObserver: NSViewRepresentable {
 @MainActor public final class TelemetryVisibilityProbeView: NSView {
     private weak var telemetry: AudioTelemetry?
     private var consumerID = UUID()
+    private var lastReportedState: TelemetryVisibilityState?
+    private var lastReportedConsumerID: UUID?
     private var windowObservers: [NSObjectProtocol] = []
     private var appHideObserver: NSObjectProtocol?
     private var appUnhideObserver: NSObjectProtocol?
@@ -754,6 +765,12 @@ public struct TelemetryVisibilityObserver: NSViewRepresentable {
     func configure(telemetry: AudioTelemetry, consumerID: UUID) {
         if self.consumerID != consumerID, let oldTelemetry = self.telemetry {
             oldTelemetry.unregisterConsumer(self.consumerID)
+            lastReportedState = nil
+            lastReportedConsumerID = nil
+        }
+        if self.telemetry !== telemetry {
+            lastReportedState = nil
+            lastReportedConsumerID = nil
         }
         self.telemetry = telemetry
         self.consumerID = consumerID
@@ -819,20 +836,23 @@ public struct TelemetryVisibilityObserver: NSViewRepresentable {
 
     public func updateVisibility() {
         guard let telemetry else { return }
-        guard let window else {
-            telemetry.reportConsumerVisibility(
-                consumerID,
-                state: TelemetryVisibilityState(hasWindow: false)
+        let state: TelemetryVisibilityState
+        if let window {
+            state = TelemetryVisibilityState(
+                hasWindow: true,
+                isViewHidden: isHiddenOrHasHiddenAncestor,
+                isWindowVisible: window.isVisible && !window.isMiniaturized,
+                isWindowUnoccluded: window.occlusionState.contains(.visible),
+                isAppHidden: NSApplication.shared.isHidden
             )
+        } else {
+            state = TelemetryVisibilityState(hasWindow: false)
+        }
+        if lastReportedConsumerID == consumerID && lastReportedState == state {
             return
         }
-        let state = TelemetryVisibilityState(
-            hasWindow: true,
-            isViewHidden: isHiddenOrHasHiddenAncestor,
-            isWindowVisible: window.isVisible && !window.isMiniaturized,
-            isWindowUnoccluded: window.occlusionState.contains(.visible),
-            isAppHidden: NSApplication.shared.isHidden
-        )
+        lastReportedConsumerID = consumerID
+        lastReportedState = state
         telemetry.reportConsumerVisibility(consumerID, state: state)
     }
 
@@ -846,6 +866,8 @@ public struct TelemetryVisibilityObserver: NSViewRepresentable {
             NotificationCenter.default.removeObserver(appUnhideObserver)
             self.appUnhideObserver = nil
         }
+        lastReportedState = nil
+        lastReportedConsumerID = nil
         telemetry?.unregisterConsumer(consumerID)
     }
 
@@ -859,7 +881,6 @@ public struct TelemetryVisibilityObserver: NSViewRepresentable {
 
 private struct ObservedWaveformWell: View {
     @ObservedObject var telemetry: AudioTelemetry
-    @State private var consumerID = UUID()
     let fallbackSamples: [Double]
     let fallbackLevel: Double
     let barCount: Int
@@ -874,12 +895,5 @@ private struct ObservedWaveformWell: View {
             barCount: barCount,
             showDbPill: showDbPill
         )
-        .background(TelemetryVisibilityObserver(telemetry: telemetry, consumerID: consumerID))
-        .onAppear {
-            telemetry.registerConsumer(consumerID)
-        }
-        .onDisappear {
-            telemetry.unregisterConsumer(consumerID)
-        }
     }
 }

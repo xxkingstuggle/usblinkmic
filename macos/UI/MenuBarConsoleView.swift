@@ -3,38 +3,22 @@ import AppKit
 import Contracts
 
 public struct MenuBarLabelView: View {
-    private let snapshot: AppSnapshot
+    private let badge: MenuBarBadgeState
 
-    public init(snapshot: AppSnapshot) {
-        self.snapshot = snapshot
+    public init(badge: MenuBarBadgeState) {
+        self.badge = badge
     }
 
-    private var iconName: String {
-        if snapshot.microphone.phase == .running {
-            return snapshot.settings.muted ? "mic.slash.fill" : "mic.fill"
-        }
-        if snapshot.phoneInternet.phase == .running {
-            return "arrow.left.arrow.right"
-        }
-        if snapshot.macInternet.phase == .running {
-            return "globe"
-        }
-        if snapshot.microphone.phase == .failed
-            || snapshot.phoneInternet.phase == .failed
-            || snapshot.macInternet.phase == .failed {
-            return "exclamationmark.triangle.fill"
-        }
-        return "mic"
+    public init(snapshot: AppSnapshot) {
+        self.badge = MenuBarBadgeState.from(snapshot)
     }
 
     public var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: iconName)
-            if snapshot.microphone.phase == .running {
-                let clamped = snapshot.level.isFinite ? max(min(snapshot.level, 1.0), 0.001) : 0.12
-                let db = max(-48.0, min(0.0, 20.0 * log10(clamped)))
-                Text(snapshot.settings.muted ? "静音" : String(format: "%.0fdB", db))
-                    .font(.caption2.monospacedDigit())
+            Image(systemName: badge.iconName)
+            if let title = badge.title, !title.isEmpty {
+                Text(title)
+                    .font(.caption2)
             }
         }
     }

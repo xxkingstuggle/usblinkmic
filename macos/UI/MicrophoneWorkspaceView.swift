@@ -290,18 +290,14 @@ struct MicrophoneWorkspaceView: View {
                 microphonePanel
                 draftBarAndErrors
 
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 14) {
-                        transportAndOutputCard
-                            .frame(minWidth: 310)
-                        quickTuningSection
-                            .frame(width: 248)
-                    }
-
-                    VStack(spacing: 16) {
-                        transportAndOutputCard
-                        quickTuningSection
-                    }
+                AdaptiveCardPairLayout(
+                    horizontalSpacing: 14,
+                    verticalSpacing: 16,
+                    minPrimaryWidth: 310,
+                    secondaryWidth: 248
+                ) {
+                    transportAndOutputCard
+                    quickTuningSection
                 }
 
                 if draft.transport == .wifi {
@@ -360,9 +356,17 @@ struct MicrophoneWorkspaceView: View {
                     Text(heroTitle)
                         .font(.title2.weight(.semibold))
                         .accessibilityAddTraits(.isHeader)
-                    Text(heroSubtitle)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    if isRunning, let telemetry {
+                        ObservedMicrophoneSubtitle(
+                            telemetry: telemetry,
+                            deviceDisplayName: deviceDisplayName,
+                            fallbackFrames: snapshot.receivedFrames
+                        )
+                    } else {
+                        Text(heroSubtitle)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer(minLength: 6)
@@ -1031,6 +1035,95 @@ struct MicrophoneWorkspaceView: View {
     }
 }
 
+private struct ObservedMicrophoneSubtitle: View {
+    @ObservedObject var telemetry: AudioTelemetry
+    let deviceDisplayName: String
+    let fallbackFrames: UInt64
+
+    var body: some View {
+        let frames = max(telemetry.receivedFrames, fallbackFrames)
+        Text(
+            frames == 0
+                ? "等待手机传来音频"
+                : "\(deviceDisplayName) → 此 Mac · 已接收 \(frames.formatted()) 帧"
+        )
+        .font(.callout.monospacedDigit())
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Single-pass responsive layout that avoids `ViewThatFits` duplicating
+/// `NSViewRepresentable` controls across multiple measuring branches.
+private struct AdaptiveCardPairLayout: Layout {
+    var horizontalSpacing: CGFloat = 14
+    var verticalSpacing: CGFloat = 16
+    var minPrimaryWidth: CGFloat = 310
+    var secondaryWidth: CGFloat = 248
+
+    private func isHorizontal(for proposedWidth: CGFloat?) -> Bool {
+        guard let width = proposedWidth, width.isFinite else { return true }
+        return width >= minPrimaryWidth + horizontalSpacing + secondaryWidth
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else {
+            return subviews.first?.sizeThatFits(proposal) ?? .zero
+        }
+        let proposedWidth = proposal.width
+        if isHorizontal(for: proposedWidth) {
+            let totalWidth = proposedWidth ?? (minPrimaryWidth + horizontalSpacing + secondaryWidth)
+            let primaryWidth = max(minPrimaryWidth, totalWidth - horizontalSpacing - secondaryWidth)
+            let primarySize = subviews[0].sizeThatFits(ProposedViewSize(width: primaryWidth, height: nil))
+            let secondarySize = subviews[1].sizeThatFits(ProposedViewSize(width: secondaryWidth, height: nil))
+            return CGSize(
+                width: totalWidth,
+                height: max(primarySize.height, secondarySize.height)
+            )
+        } else {
+            let primarySize = subviews[0].sizeThatFits(ProposedViewSize(width: proposedWidth, height: nil))
+            let secondarySize = subviews[1].sizeThatFits(ProposedViewSize(width: proposedWidth, height: nil))
+            return CGSize(
+                width: proposedWidth ?? max(primarySize.width, secondarySize.width),
+                height: primarySize.height + verticalSpacing + secondarySize.height
+            )
+        }
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else {
+            subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: proposal)
+            return
+        }
+        if isHorizontal(for: bounds.width) {
+            let primaryWidth = max(minPrimaryWidth, bounds.width - horizontalSpacing - secondaryWidth)
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: primaryWidth, height: nil)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX + primaryWidth + horizontalSpacing, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: secondaryWidth, height: nil)
+            )
+        } else {
+            let primarySize = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: primarySize.height)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + primarySize.height + verticalSpacing),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: nil)
+            )
+        }
+    }
+}
+
 private struct ConnectionSegments: NSViewRepresentable {
     let title: String
     let labels: [String]
@@ -1055,21 +1148,35 @@ private struct ConnectionSegments: NSViewRepresentable {
         if #available(macOS 27.0, *) {
             control.role = .valueSelection
         }
+        context.coordinator.cachedControlSize = control.controlSize
+        context.coordinator.cachedHeight = control.intrinsicContentSize.height
         return control
     }
 
     func updateNSView(_ control: NSSegmentedControl, context: Context) {
         context.coordinator.select = select
-        control.selectedSegment = selectedIndex
-        control.isEnabled = context.environment.isEnabled
+        if control.selectedSegment != selectedIndex {
+            control.selectedSegment = selectedIndex
+        }
+        let enabled = context.environment.isEnabled
+        if control.isEnabled != enabled {
+            control.isEnabled = enabled
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
-        CGSize(width: width, height: nsView.intrinsicContentSize.height)
+        let coordinator = context.coordinator
+        if coordinator.cachedControlSize != nsView.controlSize || coordinator.cachedHeight <= 0 {
+            coordinator.cachedControlSize = nsView.controlSize
+            coordinator.cachedHeight = nsView.intrinsicContentSize.height
+        }
+        return CGSize(width: width, height: coordinator.cachedHeight)
     }
 
     final class Coordinator: NSObject {
         var select: (Int) -> Void
+        var cachedControlSize: NSControl.ControlSize?
+        var cachedHeight: CGFloat = 0
 
         init(select: @escaping (Int) -> Void) { self.select = select }
 
@@ -1093,6 +1200,8 @@ private struct ConnectionOutputMenu: NSViewRepresentable {
     func makeNSView(context: Context) -> NSPopUpButton {
         let button = NSPopUpButton(frame: .zero, pullsDown: true)
         button.setAccessibilityLabel("目标声卡")
+        context.coordinator.cachedControlSize = button.controlSize
+        context.coordinator.cachedHeight = button.intrinsicContentSize.height
         return button
     }
 
@@ -1100,13 +1209,16 @@ private struct ConnectionOutputMenu: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.selectOutput = selectOutput
         coordinator.openDriverGuide = openDriverGuide
-        button.isEnabled = context.environment.isEnabled
-        button.setAccessibilityValue(value)
+        let enabled = context.environment.isEnabled
+        if button.isEnabled != enabled {
+            button.isEnabled = enabled
+        }
 
         let choices = [OutputDevice(id: "default", name: "系统默认声卡", isVirtual: false)] + outputs
         let content = MenuContent(value: value, selectedID: selectedID, choices: choices, showsDriverGuide: showsDriverGuide)
         guard coordinator.content != content else { return }
         coordinator.content = content
+        button.setAccessibilityValue(value)
 
         let menu = NSMenu()
         menu.addItem(withTitle: value, action: nil, keyEquivalent: "")
@@ -1137,7 +1249,12 @@ private struct ConnectionOutputMenu: NSViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
-        CGSize(width: width, height: nsView.intrinsicContentSize.height)
+        let coordinator = context.coordinator
+        if coordinator.cachedControlSize != nsView.controlSize || coordinator.cachedHeight <= 0 {
+            coordinator.cachedControlSize = nsView.controlSize
+            coordinator.cachedHeight = nsView.intrinsicContentSize.height
+        }
+        return CGSize(width: width, height: coordinator.cachedHeight)
     }
 
     struct MenuContent: Equatable {
@@ -1149,6 +1266,8 @@ private struct ConnectionOutputMenu: NSViewRepresentable {
 
     final class Coordinator: NSObject {
         var content: MenuContent?
+        var cachedControlSize: NSControl.ControlSize?
+        var cachedHeight: CGFloat = 0
         var selectOutput: ((String) -> Void)?
         var openDriverGuide: (() -> Void)?
 

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Synchronization
 
 public enum Workspace: String, CaseIterable, Codable, Sendable { case microphone, phoneInternet, macInternet, devices, logs }
 public enum TaskPhase: String, Codable, CaseIterable, Sendable { case stopped, checking, preparing, waitingUser, connecting, running, stopping, failed }
@@ -135,8 +136,12 @@ public struct TelemetryVisibilityState: Equatable, Sendable {
  private var registeredConsumers = Set<UUID>()
  private var consumerVisibility: [UUID: TelemetryVisibilityState] = [:]
  private var activeConsumers = Set<UUID>()
+ private let activeConsumersAtomic = Atomic<Bool>(false)
 
  public var hasActiveConsumers: Bool { !activeConsumers.isEmpty }
+ public nonisolated var hasActiveConsumersAtomic: Bool {
+  activeConsumersAtomic.load(ordering: .acquiring)
+ }
  public var activeConsumerCount: Int { activeConsumers.count }
  public var registeredConsumerCount: Int { registeredConsumers.count }
 
@@ -150,17 +155,24 @@ public struct TelemetryVisibilityState: Equatable, Sendable {
   self.receivedFrames = receivedFrames
  }
 
+ private func syncActiveConsumersFlag() {
+  activeConsumersAtomic.store(!activeConsumers.isEmpty, ordering: .releasing)
+ }
+
  /// Registers a view consumer without overriding its native visibility state.
  /// Activation is controlled exclusively by `reportConsumerVisibility(_:state:)`.
  public func registerConsumer(_ id: UUID) {
   registeredConsumers.insert(id)
   if let state = consumerVisibility[id], state.isEffectivelyVisible {
-   if activeConsumers.insert(id).inserted {
+   let inserted = activeConsumers.insert(id).inserted
+   syncActiveConsumersFlag()
+   if inserted {
     publishCount &+= 1
     objectWillChange.send()
    }
   } else {
    activeConsumers.remove(id)
+   syncActiveConsumersFlag()
   }
  }
 
@@ -169,12 +181,15 @@ public struct TelemetryVisibilityState: Equatable, Sendable {
   registeredConsumers.insert(id)
   consumerVisibility[id] = state
   if state.isEffectivelyVisible {
-   if activeConsumers.insert(id).inserted {
+   let inserted = activeConsumers.insert(id).inserted
+   syncActiveConsumersFlag()
+   if inserted {
     publishCount &+= 1
     objectWillChange.send()
    }
   } else {
    activeConsumers.remove(id)
+   syncActiveConsumersFlag()
   }
  }
 
@@ -183,6 +198,7 @@ public struct TelemetryVisibilityState: Equatable, Sendable {
   registeredConsumers.remove(id)
   consumerVisibility.removeValue(forKey: id)
   activeConsumers.remove(id)
+  syncActiveConsumersFlag()
  }
 
  public func setConsumerActive(_ id: UUID, active: Bool) {
@@ -206,6 +222,17 @@ public struct TelemetryVisibilityState: Equatable, Sendable {
   }
  }
 
+ /// Updates frame counters from background ticks without emitting SwiftUI publishes
+ /// while no visible telemetry consumer is attached.
+ public func updateBackgroundFrames(_ receivedFrames: UInt64) {
+  guard self.receivedFrames != receivedFrames else { return }
+  self.receivedFrames = receivedFrames
+  if hasActiveConsumers {
+   publishCount &+= 1
+   objectWillChange.send()
+  }
+ }
+
  public func reset() {
   let changed = self.level != 0 || !self.waveform.isEmpty || self.receivedFrames != 0
   self.level = 0
@@ -215,6 +242,53 @@ public struct TelemetryVisibilityState: Equatable, Sendable {
    publishCount &+= 1
    objectWillChange.send()
   }
+ }
+}
+
+public struct MenuBarBadgeState: Equatable, Sendable {
+ public var iconName: String
+ public var title: String?
+
+ public init(iconName: String = "mic", title: String? = nil) {
+  self.iconName = iconName
+  self.title = title
+ }
+
+ public static func from(_ snapshot: AppSnapshot) -> MenuBarBadgeState {
+  if snapshot.microphone.phase == .running {
+   return MenuBarBadgeState(
+    iconName: snapshot.settings.muted ? "mic.slash.fill" : "mic.fill",
+    title: snapshot.settings.muted ? "静音" : nil
+   )
+  }
+  if snapshot.phoneInternet.phase == .running {
+   return MenuBarBadgeState(iconName: "arrow.left.arrow.right")
+  }
+  if snapshot.macInternet.phase == .running {
+   return MenuBarBadgeState(iconName: "globe")
+  }
+  if snapshot.microphone.phase == .failed
+   || snapshot.phoneInternet.phase == .failed
+   || snapshot.macInternet.phase == .failed {
+   return MenuBarBadgeState(iconName: "exclamationmark.triangle.fill")
+  }
+  return MenuBarBadgeState(iconName: "mic")
+ }
+}
+
+@MainActor public final class MenuBarBadgeStore: ObservableObject {
+ @Published public private(set) var state: MenuBarBadgeState
+ public private(set) var publishCount: UInt64 = 0
+
+ public init(state: MenuBarBadgeState = MenuBarBadgeState()) {
+  self.state = state
+ }
+
+ public func update(from snapshot: AppSnapshot) {
+  let next = MenuBarBadgeState.from(snapshot)
+  guard next != state else { return }
+  publishCount &+= 1
+  state = next
  }
 }
 public enum WifiAutoPhase: String, Codable, Sendable { case off, starting, listening, pairing, preparing, streaming, paused, failed }

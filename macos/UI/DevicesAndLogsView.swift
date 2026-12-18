@@ -6,6 +6,7 @@ import Support
 struct DevicesWorkspaceView: View {
     @Environment(\.colorScheme) private var colorScheme
     let snapshot: AppSnapshot
+    var telemetry: AudioTelemetry? = nil
     let send: (UserAction) -> Void
 
     private var palette: ZenPalette { ZenPalette(colorScheme) }
@@ -396,7 +397,7 @@ struct DevicesWorkspaceView: View {
                     Text("音频流端口：TCP \(snapshot.settings.audioPort) (\(snapshot.settings.audio.format.rawValue.uppercased()) \(rateKhz)kHz)")
                         .font(.system(size: 13, weight: .semibold).monospacedDigit())
                         .foregroundStyle(palette.textPrimary)
-                    Text("累计接收音频帧：\(snapshot.receivedFrames.formatted()) 帧")
+                    Text("累计接收音频帧：\(max(snapshot.receivedFrames, telemetry?.receivedFrames ?? 0).formatted()) 帧")
                         .font(.system(size: 12).monospacedDigit())
                         .foregroundStyle(palette.textSecondary)
                 }

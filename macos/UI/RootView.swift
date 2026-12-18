@@ -266,6 +266,7 @@ public struct RootView: View {
         case .devices:
             DevicesWorkspaceView(
                 snapshot: snapshot,
+                telemetry: telemetry,
                 send: send
             )
         case .logs:

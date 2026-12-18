@@ -1,21 +1,16 @@
 import SwiftUI
 import AppKit
+import Contracts
 import Core
 import UI
 
 @main struct USBLinkMicApp: App {
-    @StateObject private var controller = SessionController(wifiAutoConnect: true)
+    private let controller = SessionController(wifiAutoConnect: true)
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
 
     var body: some Scene {
         Window("USB LinkMic", id: "main") {
-            RootView(
-                snapshot: controller.snapshot,
-                telemetry: controller.telemetry,
-                send: { controller.send($0, source: .ui) }
-            )
-            .frame(minWidth: 800, minHeight: 560)
-            .onAppear {
+            MainWindowHostView(controller: controller) {
                 delegate.controller = controller
                 controller.boot()
             }
@@ -38,15 +33,46 @@ import UI
         }
 
         MenuBarExtra {
-            MenuBarConsoleView(
-                snapshot: controller.snapshot,
-                telemetry: controller.telemetry,
-                send: { controller.send($0, source: .menuBar) }
-            )
+            MenuBarPopoverHostView(controller: controller)
         } label: {
-            MenuBarLabelView(snapshot: controller.snapshot)
+            MenuBarLabelHostView(badgeStore: controller.menuBarBadge)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct MainWindowHostView: View {
+    @ObservedObject var controller: SessionController
+    let onAppear: () -> Void
+
+    var body: some View {
+        RootView(
+            snapshot: controller.snapshot,
+            telemetry: controller.telemetry,
+            send: { controller.send($0, source: .ui) }
+        )
+        .frame(minWidth: 800, minHeight: 560)
+        .onAppear(perform: onAppear)
+    }
+}
+
+private struct MenuBarPopoverHostView: View {
+    @ObservedObject var controller: SessionController
+
+    var body: some View {
+        MenuBarConsoleView(
+            snapshot: controller.snapshot,
+            telemetry: controller.telemetry,
+            send: { controller.send($0, source: .menuBar) }
+        )
+    }
+}
+
+private struct MenuBarLabelHostView: View {
+    @ObservedObject var badgeStore: MenuBarBadgeStore
+
+    var body: some View {
+        MenuBarLabelView(badge: badgeStore.state)
     }
 }
 

@@ -871,4 +871,65 @@ final class AuditRecoveryProbeTests: XCTestCase {
   XCTAssertTrue(invalidLog?.message.contains("[IP]") ?? false)
   _ = await controller.shutdown(timeout: 0.5)
  }
+
+ @MainActor func testMenuBarBadgeIsStaticDuringStreamingAndIgnoresLevelAndLogChurn() {
+  let store = MenuBarBadgeStore()
+  var snapshot = AppSnapshot()
+  store.update(from: snapshot)
+  XCTAssertEqual(store.state, MenuBarBadgeState(iconName: "mic", title: nil))
+  XCTAssertEqual(store.publishCount, 0)
+
+  snapshot.microphone.phase = .running
+  snapshot.audioState = .streaming
+  snapshot.level = 0.25
+  store.update(from: snapshot)
+  XCTAssertEqual(store.state, MenuBarBadgeState(iconName: "mic.fill", title: nil))
+  XCTAssertEqual(store.publishCount, 1)
+
+  // Level, waveform, receivedFrames, and logs must never cause menu bar redraws.
+  for i in 1...50 {
+   snapshot.level = Double(i) / 50.0
+   snapshot.waveform = [snapshot.level]
+   snapshot.receivedFrames = UInt64(i * 10)
+   snapshot.logs.append(LogEntry(module: "audio", stage: "metrics", message: "frame=\(i)"))
+   store.update(from: snapshot)
+  }
+  XCTAssertEqual(store.state, MenuBarBadgeState(iconName: "mic.fill", title: nil))
+  XCTAssertEqual(store.publishCount, 1, "Menu bar badge must not publish on live dB/waveform/log updates")
+
+  snapshot.settings.muted = true
+  store.update(from: snapshot)
+  XCTAssertEqual(store.state, MenuBarBadgeState(iconName: "mic.slash.fill", title: "静音"))
+  XCTAssertEqual(store.publishCount, 2)
+
+  snapshot.microphone.phase = .stopped
+  store.update(from: snapshot)
+  XCTAssertEqual(store.state, MenuBarBadgeState(iconName: "mic", title: nil))
+  XCTAssertEqual(store.publishCount, 3)
+ }
+
+ @MainActor func testAudioTelemetryAtomicFlagAndBackgroundFramesRespectVisibility() {
+  let telemetry = AudioTelemetry()
+  let consumer = UUID()
+  XCTAssertFalse(telemetry.hasActiveConsumersAtomic)
+
+  telemetry.updateBackgroundFrames(42)
+  XCTAssertEqual(telemetry.receivedFrames, 42)
+  XCTAssertEqual(telemetry.publishCount, 0, "Background frame updates must not publish with no visible consumer")
+
+  telemetry.reportConsumerVisibility(consumer, state: TelemetryVisibilityState(hasWindow: true))
+  XCTAssertTrue(telemetry.hasActiveConsumersAtomic)
+  let publishesAfterVisible = telemetry.publishCount
+
+  telemetry.updateBackgroundFrames(43)
+  XCTAssertEqual(telemetry.receivedFrames, 43)
+  XCTAssertEqual(telemetry.publishCount, publishesAfterVisible + 1)
+
+  telemetry.unregisterConsumer(consumer)
+  XCTAssertFalse(telemetry.hasActiveConsumersAtomic)
+  let publishesAfterUnregister = telemetry.publishCount
+  telemetry.updateBackgroundFrames(100)
+  XCTAssertEqual(telemetry.receivedFrames, 100)
+  XCTAssertEqual(telemetry.publishCount, publishesAfterUnregister)
+ }
 }
