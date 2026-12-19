@@ -418,11 +418,11 @@ class MicrophoneService : Service() {
         val stopIntent = Intent(this, MicrophoneService::class.java).setAction("STOP").putExtra("session", currentRequest.session)
         var captureThread: Thread? = null
         try {
-            startForeground(10, Notifications.create(
+            startForeground(LiveStatus.AUDIO.id, Notifications.create(
                 this,
-                "USB LinkMic · 正在采音",
+                "USB LinkMic · 准备采音",
                 stopIntent,
-                subtitle = "麦克风正向 Mac 传输音频 · 点按查看状态或停止",
+                subtitle = "正在启动麦克风",
                 stopLabel = "停止采音",
             ))
             captureThread = Thread({ capture(capture, startId) }, "linkmic-capture").apply { isDaemon = true }
@@ -545,6 +545,8 @@ class MicrophoneService : Service() {
             )
             Runtime.resetAudioMeter()
             Runtime.updateAudio(r) {
+                Notifications.show(this, LiveStatus.AUDIO,
+                    Intent(this, MicrophoneService::class.java).setAction("STOP").putExtra("session", r.session))
                 it.copy(
                     microphone = ModuleStatus(TaskPhase.RUNNING, "正在采音", "系统静音状态通过 Android 录音状态回报"),
                     effectiveAudio = p,
