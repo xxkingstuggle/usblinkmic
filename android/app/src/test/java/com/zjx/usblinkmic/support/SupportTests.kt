@@ -14,6 +14,7 @@ import com.zjx.usblinkmic.platform.CapabilityProvider
 import com.zjx.usblinkmic.platform.NcmShellCommand
 import com.zjx.usblinkmic.platform.Request
 import com.zjx.usblinkmic.platform.Runtime
+import com.zjx.usblinkmic.platform.SessionNoiseSuppression
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,6 +33,43 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class SupportTests {
+    @Test
+    fun noisePreferenceSurvivesAudioSettingsReplacement() {
+        val preferences = MemoryPreferences()
+        val store = SettingsStore(preferences)
+        assertFalse(store.noiseSuppression)
+        store.noiseSuppression = true
+        store.save(Settings())
+        assertTrue(SettingsStore(preferences).noiseSuppression)
+    }
+
+    @Test
+    fun noiseRequiresSuccessfulEnableAndReadbackAndReleasesOnce() {
+        for (scenario in listOf("off", "missing", "rejected", "disabled", "exception", "enabled")) {
+            var created = false
+            var releases = 0
+            val noise = SessionNoiseSuppression { message -> println(message) }
+            noise.configure({ scenario != "off" }) {
+                created = true
+                if (scenario == "missing") return@configure null
+                object : SessionNoiseSuppression.Effect {
+                    override fun enable() = if (scenario == "rejected") -1 else 0
+                    override fun enabled(): Boolean {
+                        check(scenario != "exception")
+                        return scenario != "disabled"
+                    }
+                    override fun release() { releases++ }
+                }
+            }
+            assertEquals(scenario != "off", created)
+            assertEquals(scenario == "enabled", noise.verify() == "系统降噪已启用")
+            if (scenario == "enabled") assertEquals(0, releases)
+            noise.close()
+            noise.close()
+            assertEquals(if (created && scenario != "missing") 1 else 0, releases)
+        }
+    }
+
     @Test
     fun stereoDictationUsesSpeechSourceWithoutChangingDefaults() {
         val preset = Capabilities.STEREO_DICTATION

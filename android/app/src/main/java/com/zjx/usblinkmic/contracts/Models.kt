@@ -75,6 +75,8 @@ data class AppSnapshot(
  val vpnPermission: PermissionState = PermissionState.NOT_REQUESTED,
  val settings: Settings = Settings(),
  val effectiveAudio: AudioParameters? = null,
+ val noiseSuppression: Boolean = false,
+ val noiseStatus: String = "",
  val level: Double = 0.0,
  val waveform: List<Double> = emptyList(),
  val frames: Long = 0,
@@ -100,4 +102,5 @@ sealed interface UserAction {
  data object CancelPairing : UserAction
  data class ForgetMac(val macId: String) : UserAction
  data class SetWifiAutoConnect(val enabled: Boolean) : UserAction
+ data class SetNoiseSuppression(val enabled: Boolean) : UserAction
 }

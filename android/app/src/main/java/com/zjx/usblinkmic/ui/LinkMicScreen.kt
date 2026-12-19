@@ -731,6 +731,26 @@ private fun SettingsPage(
             subtitle = "控制音频引擎、通信参数与安卓底层权限",
         )
 
+        ZenGroup(palette, "手机拾音") {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("系统降噪", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                    Text("自动保存，下次 USB 或 Wi-Fi 拾音生效", fontSize = 12.sp, color = palette.textSecondary)
+                    if (snapshot.microphone.phase == TaskPhase.RUNNING) {
+                        Text("本次拾音：${snapshot.noiseStatus}", fontSize = 12.sp, color = palette.textSecondary)
+                    }
+                }
+                Switch(
+                    checked = snapshot.noiseSuppression,
+                    onCheckedChange = { onAction(UserAction.SetNoiseSuppression(it)) },
+                    modifier = Modifier.testTag("noiseSuppression"),
+                )
+            }
+        }
+
         ZenGroup(palette, "Wi-Fi 自动连接与已绑定 Mac") {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),

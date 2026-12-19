@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import com.zjx.usblinkmic.contracts.*
+import com.zjx.usblinkmic.support.SettingsStore
 import com.zjx.usblinkmic.support.SocketWriteWatchdog
 import org.json.JSONObject
 import java.io.DataOutputStream
@@ -441,6 +442,7 @@ class MicrophoneService : Service() {
     private fun capture(capture: Capture, startId: Int) {
         val r = capture.request
         var ownedAudio: AudioRecord? = null
+        val noise = SessionNoiseSuppression { Runtime.log(r.mode, "noiseSuppression", it, session = r.session) }
         try {
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
@@ -510,8 +512,11 @@ class MicrophoneService : Service() {
             )
             if (!isCurrent(capture)) return
 
+            noise.prepare(audio.audioSessionId) { SettingsStore(this).noiseSuppression }
             audio.startRecording()
             check(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "AUDIO_HARDWARE_BUSY" }
+            val noiseStatus = noise.verify()
+            Runtime.log(r.mode, "noiseSuppression", noiseStatus, session = r.session)
             capture.startedAtElapsedMs = android.os.SystemClock.elapsedRealtime()
             if (!markRecording(capture)) return
             registerSilencingCallback(capture, audio)
@@ -543,6 +548,7 @@ class MicrophoneService : Service() {
                 it.copy(
                     microphone = ModuleStatus(TaskPhase.RUNNING, "正在采音", "系统静音状态通过 Android 录音状态回报"),
                     effectiveAudio = p,
+                    noiseStatus = noiseStatus,
                     controlledByMac = r.mode == "audio",
                     frames = 0,
                     level = 0.0,
@@ -666,6 +672,7 @@ class MicrophoneService : Service() {
                 elapsedMs = runMs
             )
             capture.closeResources()
+            noise.close()
             try { ownedAudio?.release() } catch (_: Exception) { }
             val stopThisStart = releaseCapture(capture)
             Runtime.onMicrophoneServiceStopped(r.session, r.error)

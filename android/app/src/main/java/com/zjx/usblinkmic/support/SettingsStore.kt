@@ -2,6 +2,7 @@ package com.zjx.usblinkmic.support
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import com.zjx.usblinkmic.contracts.AudioParameters
 import com.zjx.usblinkmic.contracts.PCMFormat
 import com.zjx.usblinkmic.contracts.RecordingSource
@@ -10,6 +11,12 @@ import org.json.JSONObject
 
 class SettingsStore internal constructor(private val preferences: SharedPreferences) {
     constructor(context: Context) : this(context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE))
+
+    var noiseSuppression: Boolean
+        get() = preferences.getBoolean("noiseSuppression", false)
+        set(value) {
+            preferences.edit { putBoolean("noiseSuppression", value) }
+        }
 
     fun load(): Settings {
         val jsonText = preferences.getString(SETTINGS_KEY, null) ?: return Settings()

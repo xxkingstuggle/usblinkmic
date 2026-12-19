@@ -9,6 +9,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -18,6 +20,7 @@ import com.zjx.usblinkmic.contracts.LogEntry
 import com.zjx.usblinkmic.contracts.ModuleStatus
 import com.zjx.usblinkmic.contracts.Settings
 import com.zjx.usblinkmic.contracts.TaskPhase
+import com.zjx.usblinkmic.contracts.UserAction
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -53,6 +56,17 @@ class AndroidUiRenderTest {
         render("android-network", streamingSnapshot()) {
             composeRule.onNodeWithText("网络互联").performClick()
         }
+    }
+
+    @Test
+    fun localNoiseSwitchRequestsEnable() {
+        val actions = mutableListOf<UserAction>()
+        composeRule.setContent {
+            LinkMicScreen(snapshot = idleSnapshot(), onAction = { actions.add(it) })
+        }
+        composeRule.onNodeWithText("设置与诊断").performClick()
+        composeRule.onNodeWithTag("noiseSuppression").performScrollTo().assertIsOff().performClick()
+        org.junit.Assert.assertEquals(UserAction.SetNoiseSuppression(true), actions.last())
     }
 
     @Test

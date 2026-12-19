@@ -47,7 +47,12 @@ class MainActivity : ComponentActivity() {
  override fun onCreate(savedInstanceState: Bundle?) {
   super.onCreate(savedInstanceState)
   Runtime.attach(this)
-  try { Runtime.update { it.copy(settings=SettingsStore(this).load()) } } catch(e: Exception) { Runtime.log("settings","loadFailed",e.message ?: "配置无法读取") }
+  try {
+   val store = SettingsStore(this)
+   val noiseSuppression = store.noiseSuppression
+   val settings = store.load()
+   Runtime.update { it.copy(settings = settings, noiseSuppression = noiseSuppression) }
+  } catch(e: Exception) { Runtime.log("settings","loadFailed",e.message ?: "配置无法读取") }
   trustStore = WifiTrustStore(this)
   val connector = Runtime.getWifiAutoConnector(this)
   connector.onSessionReady = { sessionID, token, host, port, audio ->
@@ -220,6 +225,14 @@ class MainActivity : ComponentActivity() {
    is UserAction.PairWithMac -> wifiAutoConnector.startPairing(action.macId)
    UserAction.CancelPairing -> wifiAutoConnector.cancelPairing()
    is UserAction.ForgetMac -> wifiAutoConnector.forgetMac(action.macId)
+   is UserAction.SetNoiseSuppression -> {
+    try {
+     SettingsStore(this).noiseSuppression = action.enabled
+     Runtime.update { it.copy(noiseSuppression = action.enabled) }
+    } catch (error: RuntimeException) {
+     Runtime.log("settings", "saveSettingFailed", error.message ?: "无法保存系统降噪设置")
+    }
+   }
    is UserAction.SetWifiAutoConnect -> {
     val next = Runtime.state.value.settings.copy(wifiAutoConnect = action.enabled)
     try {
