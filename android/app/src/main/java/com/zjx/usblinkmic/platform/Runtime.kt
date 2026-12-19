@@ -37,6 +37,7 @@ object Runtime {
  val cancelledSessions = ConcurrentHashMap<String, String>()
  @Volatile var audioRequest: Request? = null
  @Volatile var vpnRequest: Request? = null
+ private var phoneSharing: PhoneSharingNotice? = null
  private data class ControlLaunch(val intent: Intent, val created: Long)
  private val controlLaunches = LinkedHashMap<String, ControlLaunch>()
  @Synchronized fun stageAdbCommand(intent: Intent): String {
@@ -116,6 +117,7 @@ object Runtime {
 
  @Synchronized fun attach(context: Context) {
   if(diagnosticFile!=null)return
+  phoneSharing = (context.applicationContext as? android.app.Application)?.let(::PhoneSharingNotice)
   val file=File(context.applicationContext.filesDir,"diagnostics.jsonl")
   diagnosticFile=file
   try {
@@ -242,7 +244,10 @@ object Runtime {
    handler.post {
     val current = state.value
     val next = block(current)
-    if (next != current) state.value = next
+    if (next != current) {
+     state.value = next
+     if (current.phoneInternet.phase != next.phoneInternet.phase) phoneSharing?.setRunning(next.phoneInternet.phase == TaskPhase.RUNNING)
+    }
    }
   } else {
    val current = state.value
