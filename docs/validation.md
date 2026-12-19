@@ -2,6 +2,13 @@
 
 统一检查入口为 `bash scripts/validate.sh`。构建环境见[开发指南](development.md)，完整场景见[验收矩阵](acceptance.md)。
 
+## 双声道语音识别、系统降噪与超级岛本地替换验证（2026-12-19）
+
+- **合并与构建**：`main` 快进合并至 `0e9cfb1`，生成 `build/local/4.0.18-stereo.2`。macOS ad-hoc 签名、Android 签名、内嵌 APK 与独立 APK 一致、54 项资源哈希、ZIP 与 DMG 校验通过。替换时保留两端原有应用数据；安卓首次授予通知权限，Mac 应用版本为 `4.0.18-stereo.2`。
+- **实际设备（REDMI Turbo 4 Pro，Android 17 / OS 4.0.2.0，USB）**：采音保持 `VOICE_RECOGNITION`、48 kHz、双声道、PCM i16。在安卓「设置与诊断 → 手机拾音」打开「系统降噪」并重新开始拾音后，界面显示「本次拾音：系统降噪已启用」；`dumpsys audio` 报告 `effects client='ns', dev='ns'`，`dumpsys media.audio_flinger` 的录音线程有 1 条 `ns` 效果链（UUID `1d97bb0b-9e2f-4403-9ae3-58c2554306f8`）。只验证 Android 原生 `NoiseSuppressor`，不宣称启用小米私有 AI 降噪。
+- **焦点通知**：`dumpsys notification --noredact` 显示拾音通知 `id=10` 为 `focusType=PARAMS`，包含 `param_v2`（`linkmic_audio`、7 天有效、大小岛信息）与 `miui.focus.pics`。未逐屏目视核对岛面样式；WLAN 音频与双向供网的超级岛未单独实测。
+- **自动化与范围**：工作流阶段 `assembleDebug`、Android Lint（0 errors，34 条既有 warnings）与相关单测通过；全量 Android 单测 52/53 通过，唯一失败是既有 `WifiAutoConnectTests` 基线。本次合并后完成 Release 构建与签名包校验，未推送远端。
+
 ## Android 全类静态性能排查与低占用优化（2026-12-18）
 
 - **全量静态排查范围**：逐一排查 `android/app/src/main/java/com/zjx/usblinkmic/` 全部 17 个 Kotlin/Java 源码文件、`AndroidManifest.xml`、`build.gradle.kts` 及 `third_party/gnirehtet-android`，不改动跨平台协议字段与行为语义。
