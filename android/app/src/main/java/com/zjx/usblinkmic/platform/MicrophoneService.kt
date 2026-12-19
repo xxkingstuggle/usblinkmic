@@ -515,6 +515,23 @@ class MicrophoneService : Service() {
             capture.startedAtElapsedMs = android.os.SystemClock.elapsedRealtime()
             if (!markRecording(capture)) return
             registerSilencingCallback(capture, audio)
+            if (p.source == RecordingSource.VOICE_RECOGNITION && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val mapping = try {
+                    val microphones = audio.activeMicrophones
+                    if (microphones.isEmpty()) "unknown" else microphones.joinToString(";") { mic ->
+                        mic.channelMapping.joinToString(prefix = "[", postfix = "]") { channel ->
+                            "${channel.first}:${channel.second}"
+                        }
+                    }
+                } catch (error: java.io.IOException) {
+                    "unavailable:${error.javaClass.simpleName}"
+                } catch (error: SecurityException) {
+                    "unavailable:${error.javaClass.simpleName}"
+                } catch (error: UnsupportedOperationException) {
+                    "unavailable:${error.javaClass.simpleName}"
+                }
+                Runtime.log(r.mode, "speechCapture", "channels=${audio.channelCount} micMappings=$mapping", session = r.session)
+            }
             Runtime.log(
                 r.mode,
                 "recordingStarted",

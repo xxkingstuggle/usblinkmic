@@ -12,6 +12,15 @@ struct MicrophoneSettingsDraft: Equatable {
     var pairingCode: String
     var audioPort: Int
     var listenAddress: String
+    var resetGainOnSave = false
+
+    mutating func useStereoDictation() {
+        audio.sampleRate = 48_000
+        audio.channels = 2
+        audio.format = .i16
+        audio.source = .voiceRecognition
+        resetGainOnSave = true
+    }
 
     init(from settings: Contracts.Settings) {
         self.transport = settings.transport
@@ -30,6 +39,7 @@ struct MicrophoneSettingsDraft: Equatable {
         copy.purpose = self.purpose
         copy.outputUID = self.outputUID
         copy.audio = self.audio
+        if resetGainOnSave { copy.gain = 1 }
         copy.wifiHost = self.wifiHost
         copy.pairingCode = self.pairingCode
         copy.audioPort = self.audioPort
@@ -39,6 +49,9 @@ struct MicrophoneSettingsDraft: Equatable {
 
     func diffSummaries(from baseline: Contracts.Settings) -> [String] {
         var diffs: [String] = []
+        if resetGainOnSave && baseline.gain != 1 {
+            diffs.append("增益重置为 1×")
+        }
         if transport != baseline.transport {
             diffs.append("通道: \(baseline.transport == .usb ? "USB" : "Wi-Fi") → \(transport == .usb ? "USB" : "Wi-Fi")")
         }
@@ -109,7 +122,7 @@ struct MicrophoneWorkspaceView: View {
     private var isRunning: Bool { status.phase == .running || snapshot.audioState == .streaming }
 
     private var isDirty: Bool {
-        draft != MicrophoneSettingsDraft(from: snapshot.settings)
+        draft.merge(into: snapshot.settings) != snapshot.settings
     }
 
     private var usbDevice: Device? {
@@ -872,6 +885,15 @@ struct MicrophoneWorkspaceView: View {
     private var audioOptionsCard: some View {
         DisclosureGroup(isExpanded: $showAudioOptions) {
             VStack(spacing: 0) {
+                settingRow(title: "语音输入预设", showDivider: true) {
+                    Button("双声道听写 · 48 kHz · 语音识别 · 1×") {
+                        draft.useStereoDictation()
+                    }
+                    .controlSize(.small)
+                    .disabled(snapshot.isSavingSettings)
+                    .help("保存后重新开始拾音。实际启用的麦克风由手机系统决定。")
+                }
+
                 settingRow(title: "音频采样率", showDivider: true) {
                     Menu {
                         ForEach(Capabilities.sampleRates, id: \.self) { rate in
@@ -960,6 +982,7 @@ struct MicrophoneWorkspaceView: View {
                             .fontWeight(.medium)
                         Spacer()
                         Button {
+                            draft.resetGainOnSave = false
                             send(.setGain(1.0))
                         } label: {
                             Text("\(snapshot.settings.gain, format: .number.precision(.fractionLength(2)))×")
@@ -972,7 +995,10 @@ struct MicrophoneWorkspaceView: View {
 
                     Slider(value: Binding(
                         get: { snapshot.settings.gain },
-                        set: { send(.setGain($0)) }
+                        set: {
+                            draft.resetGainOnSave = false
+                            send(.setGain($0))
+                        }
                     ), in: 0...4) {
                         Text("输入数字增益")
                     }

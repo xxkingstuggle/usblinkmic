@@ -7,6 +7,7 @@ enum class RecordingSource { MICROPHONE, UNPROCESSED, VOICE_RECOGNITION }
 data class AudioParameters(val sampleRate: Int = 44100, val channels: Int = 1, val format: PCMFormat = PCMFormat.I16, val source: RecordingSource = RecordingSource.MICROPHONE)
 
 object Capabilities {
+ val STEREO_DICTATION = AudioParameters(48_000, 2, PCMFormat.I16, RecordingSource.VOICE_RECOGNITION)
  const val PROTOCOL_VERSION = 4
  const val CONTROL_REVISION = 1
  const val RUNTIME_REVISION = 417

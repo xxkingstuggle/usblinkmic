@@ -828,6 +828,23 @@ private fun SettingsPage(
         }
 
         ZenGroup(palette, "音频采集规格") {
+            ZenSecondaryButton("双声道听写 · 48 kHz · 语音识别", palette) {
+                val preset = Capabilities.STEREO_DICTATION
+                onDraftChange(
+                    draft.copy(
+                        sampleRate = preset.sampleRate.toString(),
+                        channels = preset.channels.toString(),
+                        format = preset.format,
+                        source = preset.source,
+                    )
+                )
+            }
+            Text(
+                "USB 连接请在 Mac 端选择预设。实际启用的麦克风由手机系统决定。",
+                color = palette.textSecondary,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
             ZenChoiceRow(
                 palette,
                 title = "采样率",

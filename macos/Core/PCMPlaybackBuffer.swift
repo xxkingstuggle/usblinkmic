@@ -1,6 +1,6 @@
+import Contracts
 import Foundation
 import Synchronization
-import Contracts
 
 /// One producer (the serial receiver queue), one consumer (the HAL render callback).
 /// The render path only reads atomics and copies from preallocated storage.
@@ -18,9 +18,22 @@ final class PCMPlaybackBuffer: @unchecked Sendable {
  private let discardedBacklogSamples = Atomic<Int>(0)
  private let droppedInputSamples = Atomic<Int>(0)
  private let peakQueuedSamples = Atomic<Int>(0)
+ private let preLimitOverloadFrames = Atomic<Int>(0)
+ private var limiter: VirtualMicrophoneLimiter?
  let callbackCount = Atomic<Int>(0)
  let gainBits = Atomic<UInt32>(Float(1).bitPattern)
  let muted = Atomic<Bool>(false)
+
+ convenience init(settings: Settings) {
+  let rate = settings.audio.sampleRate
+  let channels = settings.audio.channels
+  self.init(capacity: rate * channels, channels: channels, maximumBufferedFrames: rate / 10)
+  if settings.purpose == .virtualMicrophone {
+   limiter = VirtualMicrophoneLimiter(sampleRate: rate)
+  }
+  gainBits.store(Float(settings.gain).bitPattern, ordering: .relaxed)
+  muted.store(settings.muted, ordering: .relaxed)
+ }
 
  init(capacity: Int, channels: Int = 1, maximumBufferedFrames: Int? = nil) {
   let safeChannels = max(1, channels)
@@ -62,7 +75,8 @@ final class PCMPlaybackBuffer: @unchecked Sendable {
   let start = write % capacity
   for index in input.indices {
    let destinationIndex = start + index
-   samples[destinationIndex < capacity ? destinationIndex : destinationIndex - capacity] = input[index]
+   let slot = destinationIndex < capacity ? destinationIndex : destinationIndex - capacity
+   samples[slot] = input[index]
   }
   receivedSamples.wrappingAdd(input.count, ordering: .relaxed)
   if !input.isEmpty {
@@ -80,7 +94,10 @@ final class PCMPlaybackBuffer: @unchecked Sendable {
 
  /// Decodes and measures an input packet in one pass. A full ring drops this packet
  /// and records it, but never advances the consumer cursor or fails the audio session.
- func writeAndMeasure(sampleCount: Int, channels inputChannels: Int, measure: Bool = true, sampleAt: (Int) throws -> Float) throws -> (accepted: Bool, level: Double, trend: [Double]) {
+ func writeAndMeasure(
+  sampleCount: Int, channels inputChannels: Int, measure: Bool = true,
+  sampleAt: (Int) throws -> Float
+ ) throws -> (accepted: Bool, level: Double, trend: [Double]) {
   guard sampleCount > 0, inputChannels == channels, sampleCount % channels == 0 else {
    throw LinkError.failure("BAD_FRAME", "PCM帧未对齐")
   }
@@ -148,12 +165,20 @@ final class PCMPlaybackBuffer: @unchecked Sendable {
    }
   }
 
-  let rendered = min(count, available)
-  let volume = muted.load(ordering: .relaxed) ? Float(0) : Float(bitPattern: gainBits.load(ordering: .relaxed))
+  let rendered = min(count - count % channels, available)
+  let gain = Float(bitPattern: gainBits.load(ordering: .relaxed))
+  let volume = muted.load(ordering: .relaxed) ? 0 : gain
+  let copyGain = limiter == nil ? volume : 1
   let start = read % capacity
   for index in 0..<rendered {
    let sourceIndex = start + index
-   destination[index] = samples[sourceIndex < capacity ? sourceIndex : sourceIndex - capacity] * volume
+   let slot = sourceIndex < capacity ? sourceIndex : sourceIndex - capacity
+   destination[index] = samples[slot] * copyGain
+  }
+  if let overloads = limiter?.apply(
+   to: destination, frames: rendered / channels, channels: channels, gain: volume
+  ), overloads > 0 {
+   preLimitOverloadFrames.wrappingAdd(overloads, ordering: .relaxed)
   }
   if rendered < count {
    destination.advanced(by: rendered).update(repeating: 0, count: count - rendered)
@@ -172,6 +197,7 @@ final class PCMPlaybackBuffer: @unchecked Sendable {
    enqueuedFrames: enqueuedSamples.load(ordering: .relaxed) / channels,
    renderedFrames: consumedSamples.load(ordering: .relaxed) / channels,
    underrunFrames: underrunSamples.load(ordering: .relaxed) / channels,
+   preLimitOverloadFrames: preLimitOverloadFrames.load(ordering: .relaxed),
    discardedBacklogFrames: discardedBacklogSamples.load(ordering: .relaxed) / channels,
    droppedInputFrames: droppedInputSamples.load(ordering: .relaxed) / channels,
    queuedFrames: queued,
@@ -188,6 +214,7 @@ struct PCMPlaybackBufferStatistics: Sendable {
  let enqueuedFrames: Int
  let renderedFrames: Int
  let underrunFrames: Int
+ let preLimitOverloadFrames: Int
  let discardedBacklogFrames: Int
  let droppedInputFrames: Int
  let queuedFrames: Int

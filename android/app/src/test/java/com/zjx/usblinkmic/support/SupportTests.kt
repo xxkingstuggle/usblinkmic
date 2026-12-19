@@ -6,6 +6,9 @@ import android.content.SharedPreferences
 import com.zjx.usblinkmic.contracts.AppSnapshot
 import com.zjx.usblinkmic.contracts.AudioMeterState
 import com.zjx.usblinkmic.contracts.AudioParameters
+import com.zjx.usblinkmic.contracts.Capabilities
+import com.zjx.usblinkmic.contracts.PCMFormat
+import com.zjx.usblinkmic.contracts.RecordingSource
 import com.zjx.usblinkmic.contracts.Settings
 import com.zjx.usblinkmic.platform.CapabilityProvider
 import com.zjx.usblinkmic.platform.NcmShellCommand
@@ -29,6 +32,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class SupportTests {
+    @Test
+    fun stereoDictationUsesSpeechSourceWithoutChangingDefaults() {
+        val preset = Capabilities.STEREO_DICTATION
+        assertEquals(AudioParameters(48_000, 2, PCMFormat.I16, RecordingSource.VOICE_RECOGNITION), preset)
+        assertTrue(SettingsValidator.errors(Settings(audio = preset)).isEmpty())
+        assertEquals(RecordingSource.MICROPHONE, Settings().audio.source)
+    }
+
     @Test
     fun defaultSettingsPassValidation() {
         assertTrue(SettingsValidator.errors(Settings()).isEmpty())

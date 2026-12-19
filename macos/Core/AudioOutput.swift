@@ -9,6 +9,7 @@ public struct AudioOutputStatistics: Sendable, Equatable {
  public let enqueuedFrames: Int
  public let renderedFrames: Int
  public let underrunFrames: Int
+ public let preLimitOverloadFrames: Int
  public let discardedBacklogFrames: Int
  public let droppedInputFrames: Int
  public let queuedFrames: Int
@@ -17,7 +18,11 @@ public struct AudioOutputStatistics: Sendable, Equatable {
  public let capacityFrames: Int
  public let targetBufferedFrames: Int
 
- public static let empty = AudioOutputStatistics(receivedFrames: 0, enqueuedFrames: 0, renderedFrames: 0, underrunFrames: 0, discardedBacklogFrames: 0, droppedInputFrames: 0, queuedFrames: 0, peakQueuedFrames: 0, renderCallbacks: 0, capacityFrames: 0, targetBufferedFrames: 0)
+ public static let empty = AudioOutputStatistics(
+  receivedFrames: 0, enqueuedFrames: 0, renderedFrames: 0, underrunFrames: 0,
+  preLimitOverloadFrames: 0, discardedBacklogFrames: 0, droppedInputFrames: 0, queuedFrames: 0,
+  peakQueuedFrames: 0, renderCallbacks: 0, capacityFrames: 0, targetBufferedFrames: 0
+ )
 }
 
 /// A single serial producer may use this handle off the main actor. It retains
@@ -119,14 +124,26 @@ final class AudioOutputInput: @unchecked Sendable {
  public var renderCallbacks: Int { playback?.callbackCount.load(ordering:.relaxed) ?? 0 }
  public var statistics: AudioOutputStatistics {
   guard let value = playback?.statistics else { return lastStatistics }
-  return AudioOutputStatistics(receivedFrames: value.receivedFrames, enqueuedFrames: value.enqueuedFrames, renderedFrames: value.renderedFrames, underrunFrames: value.underrunFrames, discardedBacklogFrames: value.discardedBacklogFrames, droppedInputFrames: value.droppedInputFrames, queuedFrames: value.queuedFrames, peakQueuedFrames: value.peakQueuedFrames, renderCallbacks: value.renderCallbacks, capacityFrames: value.capacityFrames, targetBufferedFrames: value.targetBufferedFrames)
+  return AudioOutputStatistics(
+   receivedFrames: value.receivedFrames, enqueuedFrames: value.enqueuedFrames,
+   renderedFrames: value.renderedFrames, underrunFrames: value.underrunFrames,
+   preLimitOverloadFrames: value.preLimitOverloadFrames,
+   discardedBacklogFrames: value.discardedBacklogFrames, droppedInputFrames: value.droppedInputFrames,
+   queuedFrames: value.queuedFrames, peakQueuedFrames: value.peakQueuedFrames,
+   renderCallbacks: value.renderCallbacks, capacityFrames: value.capacityFrames,
+   targetBufferedFrames: value.targetBufferedFrames
+  )
  }
  public var diagnostics: String {
   let value = statistics
   let sampleRate = parameters?.sampleRate ?? lastSampleRate
   let queuedMilliseconds = sampleRate > 0 ? value.queuedFrames * 1000 / sampleRate : 0
   let targetMilliseconds = sampleRate > 0 ? value.targetBufferedFrames * 1000 / sampleRate : 0
-  return "queuedFrames=\(value.queuedFrames), queuedMs=\(queuedMilliseconds), peakQueuedFrames=\(value.peakQueuedFrames), renderCallbacks=\(value.renderCallbacks), consumedFrames=\(value.renderedFrames), underrunFrames=\(value.underrunFrames), overflowFrames=\(value.droppedInputFrames), backlogDropFrames=\(value.discardedBacklogFrames), targetBufferedMs=\(targetMilliseconds)"
+  return "queuedFrames=\(value.queuedFrames), queuedMs=\(queuedMilliseconds), "
+   + "peakQueuedFrames=\(value.peakQueuedFrames), renderCallbacks=\(value.renderCallbacks), "
+   + "consumedFrames=\(value.renderedFrames), underrunFrames=\(value.underrunFrames), "
+   + "overflowFrames=\(value.droppedInputFrames), backlogDropFrames=\(value.discardedBacklogFrames), "
+   + "targetBufferedMs=\(targetMilliseconds), preLimitOverloadFrames=\(value.preLimitOverloadFrames)"
  }
  public init() {}
  deinit {
@@ -308,10 +325,7 @@ final class AudioOutputInput: @unchecked Sendable {
  public func start(_ settings: Settings) throws {
   stop()
   // Keep at most 100 ms queued; the render callback discards any older backlog.
-  let channels=settings.audio.channels
-  let maximumBufferedFrames=max(1,settings.audio.sampleRate/10)
-  let buffer=PCMPlaybackBuffer(capacity:settings.audio.sampleRate*channels,channels:channels,maximumBufferedFrames:maximumBufferedFrames)
-  buffer.gainBits.store(Float(settings.gain).bitPattern,ordering:.relaxed);buffer.muted.store(settings.muted,ordering:.relaxed)
+  let buffer = PCMPlaybackBuffer(settings: settings)
   // Keep the callback context alive before the hardware can invoke it.
   playback=buffer;parameters=settings.audio;input=AudioOutputInput(playback:buffer,parameters:settings.audio)
   do {

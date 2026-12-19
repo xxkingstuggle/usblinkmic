@@ -5,6 +5,28 @@ import Contracts
 @testable import UI
 
 final class RenderTests: XCTestCase {
+    func testStereoDictationDraftPreservesRoutingUntilSave() {
+        var original = Contracts.Settings()
+        original.gain = 4
+        original.audio.sampleRate = 16_000
+        original.purpose = .virtualMicrophone
+        original.outputUID = "virtual"
+        original.muted = true
+        var draft = MicrophoneSettingsDraft(from: original)
+        draft.useStereoDictation()
+        let saved = draft.merge(into: original)
+        XCTAssertEqual(original.gain, 4)
+        XCTAssertEqual(saved.gain, 1)
+        XCTAssertEqual(saved.audio.sampleRate, 48_000)
+        XCTAssertEqual(saved.audio.channels, 2)
+        XCTAssertEqual(saved.audio.source, .voiceRecognition)
+        XCTAssertEqual(saved.audio.format, .i16)
+        XCTAssertEqual(saved.outputUID, original.outputUID)
+        XCTAssertEqual(saved.purpose, original.purpose)
+        XCTAssertTrue(saved.muted)
+        XCTAssertEqual(MicrophoneSettingsDraft(from: original).merge(into: original), original)
+    }
+
     @MainActor func testStoppedViewsRenderAtNarrowAndWideSizes() throws {
         _ = NSApplication.shared
         let root = renderDirectory()
